@@ -5,9 +5,10 @@ import base64
 import tempfile
 import threading
 import subprocess
+import io
 
 if not getattr(sys, "frozen", False):
-    for mod, pkg in {"serial": "pyserial", "win32com": "pywin32", "PIL": "Pillow"}.items():
+    for mod, pkg in {"serial": "pyserial", "win32com": "pywin32"}.items():
         try:
             __import__(mod)
         except ImportError:
@@ -18,7 +19,6 @@ import serial
 import serial.tools.list_ports
 import pythoncom
 import win32com.client
-from PIL import Image
 
 BAUD_RATE = 460800
 IMG_W = 158
@@ -26,11 +26,68 @@ IMG_H = 126
 ESP_VIDS = {0x303A, 0x1A86, 0x10C4}
 
 def find_device_port():
+    # Robust C3 detection: avoid toggling DTR/RTS (which may reset the board),
+    # allow boot time, and retry the newline handshake several times.
     ports = list(serial.tools.list_ports.comports())
+    if not ports:
+        print("[!] Chưa có cổng Serial. Tự quét lại...")
+        return None
+
+    print("[*] Đang tự nhận diện ESP32-C3 Bridge qua handshake...")
     for p in ports:
-        if p.vid in ESP_VIDS or "USB JTAG" in p.description or "ESP32" in p.description:
-            return p.device
-    return ports[0].device if len(ports) == 1 else None
+        print(f"[*] Thử {p.device} | {p.description}")
+        probe = None
+        try:
+            probe = serial.Serial()
+            probe.port = p.device
+            probe.baudrate = BAUD_RATE
+            probe.timeout = 0.35
+            probe.write_timeout = 2.5
+            probe.xonxoff = False
+            probe.rtscts = False
+            probe.dsrdtr = False
+            # Set control lines before opening, where supported.
+            probe.dtr = False
+            probe.rts = False
+            probe.open()
+            try:
+                probe.dtr = False
+                probe.rts = False
+            except Exception:
+                pass
+            # C3 may reboot when the COM port is opened by some USB-UART drivers.
+            time.sleep(2.0)
+            probe.reset_input_buffer()
+            for attempt in range(1, 4):
+                probe.write(b"HELLO?\n")
+                probe.flush()
+                deadline = time.time() + 1.0
+                while time.time() < deadline:
+                    reply = probe.readline().decode("utf-8", errors="ignore").strip()
+                    if reply == "BRIDGE:C3:ESP32PPT:1":
+                        print(f"[+] Xác nhận đúng C3 Bridge tại {p.device}")
+                        probe.close()
+                        return p.device
+                if attempt < 3:
+                    time.sleep(0.15)
+            print(f"    {p.device}: đã mở được nhưng C3 không phản hồi handshake (baud {BAUD_RATE}).")
+        except PermissionError:
+            print(f"    {p.device}: COM đang bị chiếm (Access Denied). Đóng Serial Monitor/Bridge khác.")
+        except serial.SerialTimeoutException:
+            print(f"    {p.device}: timeout khi gửi handshake. Có thể firmware không đọc Serial, baud sai hoặc board reset.")
+        except Exception as e:
+            print(f"    Không mở được {p.device}: {e}")
+        finally:
+            if probe is not None and probe.is_open:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+
+    print("[!] Không nhận được handshake từ ESP32-C3.")
+    print("    Kiểm tra đã nạp firmware C3 45s Optimized tương ứng chưa.")
+    print("    Không mở Serial Monitor đồng thời. Nếu C3 reset khi mở COM, thử cáp/driver USB khác.")
+    return None
 
 def extract_shape_text(shape):
     texts = []
@@ -58,6 +115,14 @@ def extract_shape_text(shape):
         pass
     return "\n".join(texts)
 
+def extract_slide_title(slide):
+    text = extract_slide_text(slide)
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            return line[:90]
+    return "(Không có tiêu đề)"
+
 def extract_slide_text(slide):
     all_texts = []
     try:
@@ -69,50 +134,36 @@ def extract_slide_text(slide):
         pass
     return "\n".join(all_texts).strip()
 
-def pil_image_to_rgb565_rows(pil_img):
-    img = pil_img.convert("RGB").resize((IMG_W, IMG_H), Image.Resampling.LANCZOS)
-    pixels = list(img.getdata())
-    rows_b64 = []
-    for y in range(IMG_H):
-        row_bytes = bytearray(IMG_W * 2)
-        base_idx = y * IMG_W
-        for x in range(IMG_W):
-            r, g, b = pixels[base_idx + x]
-            rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
-            row_bytes[x * 2] = rgb565 & 0xFF
-            row_bytes[x * 2 + 1] = (rgb565 >> 8) & 0xFF
-        rows_b64.append(base64.b64encode(row_bytes).decode("ascii"))
-    return rows_b64
-
-def slide_to_rgb565_rows(slide, temp_png):
-    slide.Export(temp_png, "PNG", 632, 504)
-    with Image.open(temp_png) as img:
-        return pil_image_to_rgb565_rows(img)
-
-def blank_rgb565_rows():
-    black_img = Image.new("RGB", (IMG_W, IMG_H), (12, 12, 12))
-    return pil_image_to_rgb565_rows(black_img)
-
 class PowerPointBridge:
     def __init__(self, ser):
         self.ser = ser
         self.running = True
         self.lock = threading.Lock()
         self.last_slide_signature = None
+        self.last_com_error = ""
+        self.last_status_print = 0
+        self.last_status = ""
 
     def send_line(self, line_str):
         with self.lock:
             try:
                 self.ser.write((line_str + "\n").encode("ascii"))
-                self.ser.flush()
             except Exception as e:
                 print(f"[!] Lỗi gửi dữ liệu: {e}")
 
     def get_ppt_app(self):
         try:
             return win32com.client.GetActiveObject("PowerPoint.Application")
-        except Exception:
+        except Exception as e:
+            self.last_com_error = str(e)
             return None
+
+    def print_status(self, status):
+        now = time.time()
+        if status != self.last_status or now - self.last_status_print >= 3:
+            print(status, flush=True)
+            self.last_status = status
+            self.last_status_print = now
 
     def execute_ppt_command(self, cmd):
         pythoncom.CoInitialize()
@@ -149,6 +200,8 @@ class PowerPointBridge:
                     elif line == "CMD:PREV":
                         print("[<-] Tay cầm: Slide TRƯỚC ĐÓ")
                         self.execute_ppt_command("PREV")
+                    elif line.startswith("DBG:C3"):
+                        print("[DIAG] " + line, flush=True)
                 else:
                     time.sleep(0.01)
             except Exception:
@@ -156,9 +209,11 @@ class PowerPointBridge:
 
     def sync_loop(self):
         pythoncom.CoInitialize()
-        temp_curr_png = os.path.join(tempfile.gettempdir(), "esp32_ppt_curr.png")
-        temp_next_png = os.path.join(tempfile.gettempdir(), "esp32_ppt_next.png")
         last_ping = 0
+        last_dashboard = 0
+        presentation_started = time.time()
+        last_presentation_key = None
+        slide_started = time.time()
         try:
             while self.running:
                 now = time.time()
@@ -178,39 +233,34 @@ class PowerPointBridge:
                         elif app.Windows.Count > 0:
                             current_slide = app.ActiveWindow.View.Slide
                             pres = app.ActivePresentation
-                    except Exception:
+                        else:
+                            self.print_status("[!] PowerPoint da tim thay qua COM, nhung chua co presentation/window active.")
+                    except Exception as e:
                         current_slide = None
+                        self.print_status(f"[!] COM tim thay PowerPoint nhung khong doc duoc slide: {e}")
+                else:
+                    err = self.last_com_error or "khong co chi tiet loi"
+                    self.print_status("[!] KHONG tim thay PowerPoint qua COM. Hay mo presentation, bat Slide Show, va chay bridge cung quyen (khong Run as administrator). Loi COM: " + err)
 
                 if current_slide is not None and pres is not None:
                     curr_idx = current_slide.SlideIndex
                     total_slides = pres.Slides.Count
                     sig = f"{pres.Name}_{current_slide.SlideID}_{curr_idx}_{total_slides}"
-
                     if sig != self.last_slide_signature:
                         self.last_slide_signature = sig
-                        print(f"[*] Đồng bộ Slide #{curr_idx}/{total_slides} ({pres.Name})...")
+                        slide_started = time.time()
+                        if last_presentation_key != pres.Name:
+                            last_presentation_key = pres.Name
+                            presentation_started = time.time()
+                        print(f"[*] Dashboard: slide {curr_idx}/{total_slides} (text-only; bỏ truyền ảnh)")
 
-                        slide_text = extract_slide_text(current_slide)
-                        text_b64 = base64.b64encode(slide_text.encode("utf-8")).decode("ascii")
+                    # Minimal payload: only current slide index and total.
+                    # No image capture, notes extraction, titles, or slide cache.
+                    dashboard = f"INDEX={curr_idx}\nTOTAL={total_slides}"
+                    if now - last_dashboard >= 0.25:
+                        text_b64 = base64.b64encode(dashboard.encode("ascii")).decode("ascii")
                         self.send_line(f"T:{text_b64}")
-                        time.sleep(0.015)
-
-                        curr_rows = slide_to_rgb565_rows(current_slide, temp_curr_png)
-                        for idx, r_b64 in enumerate(curr_rows):
-                            self.send_line(f"I:{idx}:{r_b64}")
-                            time.sleep(0.0035)
-
-                        if curr_idx < total_slides:
-                            next_slide = pres.Slides(curr_idx + 1)
-                            next_rows = slide_to_rgb565_rows(next_slide, temp_next_png)
-                        else:
-                            next_rows = blank_rgb565_rows()
-
-                        for idx, r_b64 in enumerate(next_rows):
-                            self.send_line(f"N:{idx}:{r_b64}")
-                            time.sleep(0.0035)
-
-                        print(f"[+] Hoàn tất đồng bộ Slide #{curr_idx} & Slide kế tiếp")
+                        last_dashboard = now
 
                 time.sleep(0.15)
         finally:
@@ -219,7 +269,7 @@ class PowerPointBridge:
 def main():
     os.system("title PowerPoint Wireless Remote Bridge")
     print("====================================================")
-    print("   HE THONG DIEU KHIEN & XEM TRUOC POWERPOINT       ")
+    print("   HE THONG DIEU KHIEN POWERPOINT - DASHBOARD       ")
     print("====================================================")
 
     ser = None
@@ -230,8 +280,9 @@ def main():
             time.sleep(2)
             continue
         try:
-            ser = serial.Serial(port, BAUD_RATE, timeout=0.1)
-            print(f"[+] Đã kết nối với thiết bị kết nối máy tính tại cổng: {port} ({BAUD_RATE} baud)")
+            ser = serial.Serial(port, BAUD_RATE, timeout=0.1, write_timeout=8)
+            print(f"[+] Đã kết nối Serial: {port} ({BAUD_RATE} baud)")
+            print("[*] Đang gửi Ping và chờ PowerPoint đang mở...")
         except serial.SerialException:
             print(f"[!] Cổng {port} của thiết bị kết nối máy tính đang bận. Thử lại sau 2 giây...")
             time.sleep(2)

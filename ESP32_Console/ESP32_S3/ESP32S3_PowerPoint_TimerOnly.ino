@@ -11,11 +11,19 @@
 #include <Adafruit_ST7735.h>
 #include <U8g2_for_Adafruit_GFX.h>
 #include <VirtualKeyboard.h>
+#include "ConsoleTypes.h"
 
 // =========================================================================
-// [MODULE ĐIỀU KHIỂN ĐỘC LẬP] - DỄ DÀNG CHUYỂN ĐỔI JOYSTICK <-> 5 NÚT BẤM
+// [1. MODULE ĐIỀU KHIỂN] - 5 NÚT ANALOG KEYES / JOYSTICK & NÚT LASER
 // =========================================================================
-#define USE_BUTTON_PAD 0
+#define USE_BUTTON_PAD 1
+#define USE_ADC_5BTN_LADDER 1
+
+constexpr int BTN_SIG_PIN   = 4;   // Chân OUT của Keyes_AD_Key (ADC1)
+constexpr int LASER_BTN_PIN = 2;   // Nút nhấn điều khiển Laser (INPUT_PULLUP -> GND)
+constexpr int LASER_PIN     = 42;  // Chân điều khiển module Laser
+constexpr bool LASER_ACTIVE_HIGH = true;
+constexpr bool LASER_HOLD_OK_FALLBACK = false;
 
 constexpr int JOY_X_PIN  = 4;
 constexpr int JOY_Y_PIN  = 5;
@@ -33,6 +41,7 @@ struct ControlSignal {
   bool shortClick;
   bool longHold;
   bool isPressed;
+  bool laserActive;
 };
 
 class InputControllerModule {
@@ -40,23 +49,89 @@ private:
   int centerX = 2048, centerY = 2048;
   bool rawSW = false, stableSW = false, longFired = false;
   uint32_t rawChanged = 0, pressAt = 0;
+  bool rawLaserBtn = false, stableLaserBtn = false;
+  uint32_t laserRawChanged = 0;
+  ControlSignal lastSig = {0, 0, false, false, false, false};
+  uint32_t lastPollMs = 0;
+  int rawLadderKey = 0, stableLadderKey = 0;
+  int lastAdcMedian = 0;
+public:
+  int adcMedian() const { return lastAdcMedian; }
+  int ladderKey() const { return stableLadderKey; }
+private:
+  uint32_t ladderChangedAt = 0, keyRepeatAt = 0;
   static constexpr int DEADZONE = 650;
-  static constexpr uint32_t DEBOUNCE_MS = 28;
+  static constexpr uint32_t DEBOUNCE_MS = 70;
+  static constexpr uint32_t KEY_REPEAT_MS = 350;
   static constexpr uint32_t LONG_PRESS_MS = 1000;
+
+  bool readRawLaserSwitch() {
+    if (LASER_BTN_PIN < 0) return false;
+    return (digitalRead(LASER_BTN_PIN) == LOW);
+  }
 
   int readAxis(int pin, int center) {
     int d = analogRead(pin) - center;
     return abs(d) < DEADZONE ? 0 : (d < 0 ? -1 : 1);
   }
 
+  // ADC ladder classifier: reference centers 0, 455, 1068, 1702, 2536;
+  // released key ~=4095. Classification is pure (no hidden state), so the
+  // ADC is sampled only once in poll() and auxiliary methods cannot interfere.
+  // Return 0=release, 1=LEFT, 2=UP, 3=DOWN, 4=RIGHT, 5=OK.
+  int readLadderButton() {
+    uint16_t samples[9];
+    for (uint8_t i = 0; i < 9; ++i) {
+      samples[i] = analogRead(BTN_SIG_PIN);
+      delayMicroseconds(180);
+    }
+    for (uint8_t i = 1; i < 9; ++i) {
+      uint16_t x = samples[i]; uint8_t j = i;
+      while (j && samples[j - 1] > x) { samples[j] = samples[j - 1]; --j; }
+      samples[j] = x;
+    }
+    return samples[4]; // raw median ADC value
+  }
+
+  int classifyWithHysteresis(int value, int previous) {
+    // V8: measured centers 0, 455, 1068, 1702, 2536.
+    // Midpoints rounded down; release boundary retained (not measured).
+    const int thresholds[] = {227, 761, 1385, 2119, 3507};
+    int key = value >= thresholds[4] ? 0 :
+              value <= thresholds[0] ? 1 :
+              value <= thresholds[1] ? 2 :
+              value <= thresholds[2] ? 3 :
+              value <= thresholds[3] ? 4 : 5;
+    if (key == previous) return key;
+    int boundary = -1;
+    if ((previous == 0 && key == 5) || (previous == 5 && key == 0)) boundary = thresholds[4];
+    else if ((previous == 1 && key == 2) || (previous == 2 && key == 1)) boundary = thresholds[0];
+    else if ((previous == 2 && key == 3) || (previous == 3 && key == 2)) boundary = thresholds[1];
+    else if ((previous == 3 && key == 4) || (previous == 4 && key == 3)) boundary = thresholds[2];
+    else if ((previous == 4 && key == 5) || (previous == 5 && key == 4)) boundary = thresholds[3];
+    if (boundary >= 0 && abs(value - boundary) < 70) return previous;
+    return key;
+  }
 public:
   void begin() {
+    analogReadResolution(12);
+    if (LASER_BTN_PIN >= 0) {
+      pinMode(LASER_BTN_PIN, INPUT_PULLUP);
+      rawLaserBtn = stableLaserBtn = readRawLaserSwitch();
+      laserRawChanged = millis();
+    }
 #if USE_BUTTON_PAD == 0
     pinMode(JOY_SW_PIN, INPUT_PULLUP);
-    analogReadResolution(12);
     analogSetPinAttenuation(JOY_X_PIN, ADC_11db);
     analogSetPinAttenuation(JOY_Y_PIN, ADC_11db);
     calibrateCenter();
+#elif USE_ADC_5BTN_LADDER == 1
+    pinMode(BTN_SIG_PIN, INPUT);
+    analogSetPinAttenuation(BTN_SIG_PIN, ADC_11db);
+    stableLadderKey = 0;
+    rawLadderKey = 0;
+    ladderChangedAt = millis();
+    keyRepeatAt = ladderChangedAt;
 #else
     pinMode(BTN_UP_PIN, INPUT_PULLUP);
     pinMode(BTN_DOWN_PIN, INPUT_PULLUP);
@@ -64,8 +139,13 @@ public:
     pinMode(BTN_RIGHT_PIN, INPUT_PULLUP);
     pinMode(BTN_OK_PIN, INPUT_PULLUP);
 #endif
+#if USE_ADC_5BTN_LADDER == 1 && USE_BUTTON_PAD == 1
+    rawSW = stableSW = false; // OK state is driven only by debounced ladder transitions
+#else
     rawSW = stableSW = readRawSelectButton();
+#endif
     rawChanged = millis();
+    lastPollMs = millis();
   }
 
   void calibrateCenter() {
@@ -84,6 +164,8 @@ public:
   bool readRawSelectButton() {
 #if USE_BUTTON_PAD == 0
     return (digitalRead(JOY_SW_PIN) == LOW);
+#elif USE_ADC_5BTN_LADDER == 1
+    return (stableLadderKey == 5);
 #else
     return (digitalRead(BTN_OK_PIN) == LOW);
 #endif
@@ -92,6 +174,10 @@ public:
   int readRawX() {
 #if USE_BUTTON_PAD == 0
     return analogRead(JOY_X_PIN);
+#elif USE_ADC_5BTN_LADDER == 1
+    if (stableLadderKey == 1) return 0;
+    if (stableLadderKey == 4) return 4095;
+    return 2048;
 #else
     if (digitalRead(BTN_LEFT_PIN) == LOW) return 0;
     if (digitalRead(BTN_RIGHT_PIN) == LOW) return 4095;
@@ -102,6 +188,10 @@ public:
   int readRawY() {
 #if USE_BUTTON_PAD == 0
     return analogRead(JOY_Y_PIN);
+#elif USE_ADC_5BTN_LADDER == 1
+    if (stableLadderKey == 2) return 0;
+    if (stableLadderKey == 3) return 4095;
+    return 2048;
 #else
     if (digitalRead(BTN_UP_PIN) == LOW) return 0;
     if (digitalRead(BTN_DOWN_PIN) == LOW) return 4095;
@@ -109,26 +199,86 @@ public:
 #endif
   }
 
+  bool pollLaserButton() {
+    uint32_t now = millis();
+    bool rl = readRawLaserSwitch();
+    if (rl != rawLaserBtn) {
+      rawLaserBtn = rl;
+      laserRawChanged = now;
+    }
+    if (rawLaserBtn != stableLaserBtn && (now - laserRawChanged >= DEBOUNCE_MS)) {
+      stableLaserBtn = rawLaserBtn;
+    }
+    bool active = stableLaserBtn;
+    if (LASER_HOLD_OK_FALLBACK && stableSW && (now - pressAt >= 650)) {
+      active = true;
+    }
+    return active;
+  }
+
   ControlSignal poll() {
     uint32_t now = millis();
-    ControlSignal sig = {0, 0, false, false, false};
+    if (now - lastPollMs < 20) {
+      ControlSignal idle = lastSig;
+      idle.moveX = idle.moveY = 0;
+      idle.shortClick = idle.longHold = false;
+      idle.laserActive = pollLaserButton();
+      lastSig = idle;
+      return idle;
+    }
+    lastPollMs = now;
+    ControlSignal sig = {0, 0, false, false, false, false};
 
 #if USE_BUTTON_PAD == 0
     sig.moveX = readAxis(JOY_X_PIN, centerX);
     sig.moveY = readAxis(JOY_Y_PIN, centerY);
+#elif USE_ADC_5BTN_LADDER == 1
+    // Keyes AD Keyboard: one OUT wire to GPIO4. Read once, classify,
+    // debounce, then generate navigation events from stable key state.
+    const int adcMedian = readLadderButton();
+    lastAdcMedian = adcMedian;
+    const int candidate = classifyWithHysteresis(adcMedian, stableLadderKey);
+    if (candidate != rawLadderKey) {
+      rawLadderKey = candidate;
+      ladderChangedAt = now;
+    }
+    bool keyChanged = false;
+    if (rawLadderKey != stableLadderKey &&
+        (now - ladderChangedAt >= DEBOUNCE_MS)) {
+      stableLadderKey = rawLadderKey;
+      keyChanged = true;
+      keyRepeatAt = now;
+    }
+    const int key = stableLadderKey;
+
+    // Layout on the pictured board:
+    // SW1=LEFT, SW2=UP, SW3=DOWN, SW4=RIGHT, SW5=OK.
+    bool movementEvent = keyChanged ||
+        (key >= 1 && key <= 4 && (now - keyRepeatAt >= KEY_REPEAT_MS));
+    if (movementEvent) {
+      if (key == 1) sig.moveX = -1;
+      else if (key == 4) sig.moveX = +1;
+      else if (key == 2) sig.moveY = -1;
+      else if (key == 3) sig.moveY = +1;
+      keyRepeatAt = now;
+    }
+    bool r = (key == 5);
+
 #else
     if (digitalRead(BTN_LEFT_PIN) == LOW) sig.moveX = -1;
     else if (digitalRead(BTN_RIGHT_PIN) == LOW) sig.moveX = 1;
     if (digitalRead(BTN_UP_PIN) == LOW) sig.moveY = -1;
     else if (digitalRead(BTN_DOWN_PIN) == LOW) sig.moveY = 1;
+    bool r = (digitalRead(BTN_OK_PIN) == LOW);
 #endif
-
-    bool r = readRawSelectButton();
+#if USE_BUTTON_PAD == 0
+    bool r = (digitalRead(JOY_SW_PIN) == LOW);
+#endif
     if (r != rawSW) {
       rawSW = r;
       rawChanged = now;
     }
-    if (rawSW != stableSW && now - rawChanged >= DEBOUNCE_MS) {
+    if (rawSW != stableSW && (USE_BUTTON_PAD == 1 && USE_ADC_5BTN_LADDER == 1 || now - rawChanged >= DEBOUNCE_MS)) {
       stableSW = rawSW;
       if (stableSW) {
         pressAt = now;
@@ -144,6 +294,8 @@ public:
       sig.longHold = true;
     }
     sig.isPressed = stableSW;
+    sig.laserActive = pollLaserButton();
+    lastSig = sig;
     return sig;
   }
 };
@@ -151,14 +303,21 @@ public:
 InputControllerModule hwControl;
 
 // =========================================================================
-// CẤU HÌNH MÀN HÌNH TFT & BUZZER
+// [2. CẤU HÌNH PHẦN CỨNG TFT, BUZZER & BẢNG MÀU DEEP NAVY]
 // =========================================================================
 constexpr int TFT_CS_PIN = 10, TFT_DC_PIN = 9, TFT_RST_PIN = 8;
 constexpr int TFT_MOSI_PIN = 11, TFT_SCLK_PIN = 12;
 constexpr int BUZZER_PIN = 7;
 
 constexpr int W = 128, H = 160;
-constexpr uint32_t SPI_CLOCK = 40000000UL;
+// 27 MHz is the original known configuration. Test 40 MHz on your panel.
+#ifndef GAME_SPI_CLOCK
+#define GAME_SPI_CLOCK 27000000UL
+#endif
+#ifndef GAME_DEBUG
+#define GAME_DEBUG 1
+#endif
+constexpr uint32_t SPI_CLOCK = GAME_SPI_CLOCK;
 constexpr int SAFE_X = 2, SAFE_Y = 2, SAFE_W = 124, SAFE_H = 156;
 
 uint8_t c3PeerMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
@@ -174,13 +333,33 @@ Preferences prefs;
 WebServer server(80);
 bool webServerRunning = false;
 
-constexpr uint16_t BLACK = ST77XX_BLACK, WHITE = ST77XX_WHITE, RED = ST77XX_RED;
-constexpr uint16_t GREEN = ST77XX_GREEN, BLUE = ST77XX_BLUE, YELLOW = ST77XX_YELLOW;
-constexpr uint16_t CYAN = ST77XX_CYAN, MAGENTA = ST77XX_MAGENTA, ORANGE = 0xFD20;
-constexpr uint16_t GRAY = 0x8410, NAVY = 0x000F, PINK = 0xF81F;
+// Bảng màu Deep Navy (#080C14) tương phản cao
+constexpr uint16_t BG_NAVY      = 0x0842; // #080C14
+constexpr uint16_t PANEL_NAVY   = 0x10A5; // #101528
+constexpr uint16_t BORDER_NAVY  = 0x296A; // #282D50
+constexpr uint16_t MUTED_SLATE  = 0x8C71; // #888D88
+
+constexpr uint16_t COLOR_SNAKE      = 0x072F; // #00E676 Xanh ngọc
+constexpr uint16_t COLOR_TETRIS     = 0x073F; // #00E5FF Xanh Cyan
+constexpr uint16_t COLOR_PACMAN     = 0xFEC0; // #FFD600 Vàng hổ phách
+constexpr uint16_t COLOR_BREAKOUT   = 0xFB60; // #FF6D00 Cam san hô
+constexpr uint16_t COLOR_POWERPOINT = 0xD01F; // #D500F9 Tím Neon
+constexpr uint16_t COLOR_SETTING    = 0xEF7D; // #ECEFF1 Trắng bạc
+
+constexpr uint16_t BLACK   = BG_NAVY;
+constexpr uint16_t WHITE   = COLOR_SETTING;
+constexpr uint16_t GREEN   = COLOR_SNAKE;
+constexpr uint16_t CYAN    = COLOR_TETRIS;
+constexpr uint16_t YELLOW  = COLOR_PACMAN;
+constexpr uint16_t ORANGE  = COLOR_BREAKOUT;
+constexpr uint16_t MAGENTA = COLOR_POWERPOINT;
+constexpr uint16_t BLUE    = 0x2C7F;
+constexpr uint16_t CORAL   = 0xFA68;
+constexpr uint16_t GRAY    = MUTED_SLATE;
+constexpr uint16_t NAVY    = PANEL_NAVY;
 
 // =========================================================================
-// TRẠNG THÁI HỆ THỐNG & CÀI ĐẶT
+// [3. TRẠNG THÁI HỆ THỐNG & BIẾN TOÀN CỤC]
 // =========================================================================
 enum State {
   MENU, SNAKE, TETRIS, PACMAN, BREAKOUT, RESULT,
@@ -190,8 +369,64 @@ enum State {
 
 State state = MENU, lastGame = MENU;
 
+// One canvas, allocated once. Direct drawing remains available on low heap.
+GFXcanvas16* gameCanvas = nullptr;
+bool gameDirty = false;
+uint32_t nextFrameUs = 0, lastFrameUs = 0, statsStartUs = 0;
+uint32_t frames = 0, frameMax = 0, frameMinFpsInterval = 0, renderMax = 0, logicMax = 0, missedFrames = 0;
+uint64_t frameSum = 0, renderSum = 0, logicSum = 0;
+uint32_t logicSamples = 0, intervalSamples = 0;
+uint8_t frameFraction = 0;
+bool isGame() { return state == SNAKE || state == TETRIS || state == PACMAN || state == BREAKOUT; }
+Adafruit_GFX& gameDraw() {
+  gameDirty = true;
+  return gameCanvas && gameCanvas->getBuffer() ? static_cast<Adafruit_GFX&>(*gameCanvas) : static_cast<Adafruit_GFX&>(tft);
+}
+void resetFrameClock() {
+  nextFrameUs = micros(); lastFrameUs = 0; frameFraction = 0; gameDirty = true;
+  statsStartUs = nextFrameUs; frames = frameMax = frameMinFpsInterval = renderMax = logicMax = missedFrames = logicSamples = intervalSamples = 0;
+  frameSum = renderSum = logicSum = 0;
+}
+void renderGame() {
+  if (!isGame()) return;
+  uint32_t now = micros();
+  if ((int32_t)(now - nextFrameUs) < 0) return;
+  // Absolute deadlines, fractional microsecond correction, no catch-up rendering.
+  uint32_t late = now - nextFrameUs;
+  uint32_t slots = late / 33333UL + 1;
+  missedFrames += slots - 1;
+  uint32_t fraction = frameFraction + slots;
+  nextFrameUs += slots * 33333UL + fraction / 3;
+  frameFraction = fraction % 3;
+  if (!gameDirty) return;
+  uint32_t begin = micros();
+  if (gameCanvas && gameCanvas->getBuffer()) tft.drawRGBBitmap(0, 0, gameCanvas->getBuffer(), W, H);
+  uint32_t cost = micros() - begin;
+  gameDirty = false;
+  renderSum += cost; renderMax = max(renderMax, cost);
+  if (lastFrameUs) {
+    uint32_t dt = begin - lastFrameUs;
+    frameSum += dt; intervalSamples++; frameMax = max(frameMax, dt);
+  }
+  lastFrameUs = begin; frames++;
+}
+void updateFPS() {
+#if GAME_DEBUG
+  uint32_t elapsed = micros() - statsStartUs;
+  if (elapsed < 1000000UL) return;
+  Serial.printf("FPS=%.2f avgFrame=%.2fms maxFrame=%.2fms minInstantFPS=%.2f renderAvg=%.2fms renderMax=%.2fms updateAvg=%.3fms updateMax=%.3fms heap=%u psram=%u missed=%u\n",
+    frames * 1000000.0 / elapsed, intervalSamples ? frameSum / (1000.0 * intervalSamples) : 0.0,
+    frameMax / 1000.0, frameMax ? 1000000.0 / frameMax : 0.0,
+    frames ? renderSum / (1000.0 * frames) : 0.0, renderMax / 1000.0,
+    logicSamples ? logicSum / (1000.0 * logicSamples) : 0.0, logicMax / 1000.0,
+    (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(), (unsigned)missedFrames);
+  statsStartUs = micros(); frames = frameMax = renderMax = logicMax = missedFrames = logicSamples = intervalSamples = 0;
+  frameSum = renderSum = logicSum = 0;
+#endif
+}
+
 const char* gameNames[] = {"SNAKE", "TETRIS", "PAC-MAN", "BREAKOUT"};
-const uint16_t gameColors[] = {GREEN, CYAN, YELLOW, ORANGE};
+const uint16_t gameColors[] = {COLOR_SNAKE, COLOR_TETRIS, COLOR_PACMAN, COLOR_BREAKOUT};
 int menuIndex = 0, resultChoice = 0;
 int settingIndex = 0, wifiMenuIndex = 0, soundMenuIndex = 0;
 int resetPressCount = 0;
@@ -202,7 +437,6 @@ constexpr int MAX_LEVEL = 10;
 int level[4] = {1, 1, 1, 1};
 bool newRecord = false;
 
-// Cấu hình Sound (GPIO 7)
 bool bgmEnabled = true;
 int soundVolume = 5;
 uint32_t lastBgmNoteMs = 0;
@@ -210,7 +444,6 @@ int bgmNoteIdx = 0;
 uint32_t sfxStopAtMs = 0;
 bool sfxActive = false;
 
-// Cấu hình Wi-Fi & AP
 enum WifiSubMode { WIFI_OFF_MODE, WIFI_STA_MODE, WIFI_AP_MODE };
 WifiSubMode currentWifiSubMode = WIFI_OFF_MODE;
 String savedSsid = "";
@@ -222,10 +455,10 @@ int scanSelectedIdx = 0;
 constexpr int WIFI_VISIBLE_ROWS = 6;
 int wifiScrollOffset = 0;
 
-// Input tổng hợp
 uint32_t lastInput = 0;
 int joyX = 0, joyY = 0;
 bool shortPress = false, longPress = false;
+bool laserState = false;
 
 int webJoyX[2] = {0, 0};
 int webJoyY[2] = {0, 0};
@@ -233,7 +466,7 @@ bool webOkPressed[2] = {false, false};
 uint32_t webLastSeen[2] = {0, 0};
 
 // =========================================================================
-// CẤU TRÚC GÓI TIN POWERPOINT
+// [4. CẤU TRÚC GÓI TIN & BỘ ĐỆM POWERPOINT ESP-NOW]
 // =========================================================================
 typedef struct __attribute__((packed)) {
   uint16_t magic;      // 0x5A77
@@ -246,12 +479,13 @@ typedef struct __attribute__((packed)) {
 
 typedef struct __attribute__((packed)) {
   uint16_t magic;      // 0x5A78
-  uint8_t cmd;         // 1: NEXT, 2: PREV, 3: PONG (Báo trạng thái S3 Online về C3)
+  uint8_t cmd;         // 1: NEXT, 2: PREV, 3: PONG
   uint8_t checksum;
 } CmdPacket;
 
 uint16_t currImgBuffer[IMG_W * IMG_H];
 uint16_t nextImgBuffer[IMG_W * IMG_H];
+uint16_t prevImgBuffer[IMG_W * IMG_H];
 uint16_t portScaledBuf[126 * 78];
 char slideTextBuf[2048];
 char rxTextBuf[2048];
@@ -260,9 +494,28 @@ uint16_t rxReceivedBytes = 0;
 volatile bool textUpdated = false;
 volatile bool currImgDirty = false;
 volatile bool nextImgDirty = false;
+volatile bool currFrameReady = false;
+volatile bool nextFrameReady = false;
+volatile bool prevFrameReady = false;
+volatile bool prevImgDirty = false;
 
 enum OrientationMode { ORIENT_LANDSCAPE, ORIENT_PORTRAIT };
-enum ContentMode { CONTENT_CURR_SLIDE, CONTENT_TEXT, CONTENT_NEXT_SLIDE };
+
+// Minimal PPT mode: one timer + current slide / total.
+int pptSlideIndex = 0;
+int pptSlideTotal = 0;
+bool pptTimerRunning = false;
+uint32_t pptTimerAccumulatedMs = 0;
+uint32_t pptTimerStartMs = 0;
+uint32_t pptLastUiTick = 0;
+constexpr uint32_t PPT_OK_HOLD_MS = 5000;
+static int pptPreviousKey = 0;
+static uint32_t pptOkPressedAt = 0;
+static bool pptOkArmed = false;
+static bool pptWaitRelease = true;
+// V8 uses calibrated physical codes directly; ignore obsolete V6 NVS mapping.
+static int pptPendingNext = 0;
+static bool pptMenuReleaseGuard = false;
 OrientationMode orientMode = ORIENT_LANDSCAPE;
 ContentMode contentMode = CONTENT_CURR_SLIDE;
 
@@ -283,7 +536,29 @@ void startWebServer();
 void stopWebServer();
 
 // =========================================================================
-// CHUẨN HÓA CHUỖI WI-FI TIẾNG VIỆT
+// [5. ĐIỀU KHIỂN LASER TOÀN CỤC]
+// =========================================================================
+void initLaser() {
+  if (LASER_PIN >= 0) {
+    pinMode(LASER_PIN, OUTPUT);
+    digitalWrite(LASER_PIN, LASER_ACTIVE_HIGH ? LOW : HIGH);
+  }
+  laserState = false;
+}
+
+void setLaser(bool active) {
+  laserState = active;
+  if (LASER_PIN >= 0) {
+    digitalWrite(LASER_PIN, (active == LASER_ACTIVE_HIGH) ? HIGH : LOW);
+  }
+}
+
+void updateGlobalLaser(bool hwLaserActive) {
+  setLaser(hwLaserActive);
+}
+
+// =========================================================================
+// [6. CHUẨN HÓA TÊN WI-FI TIẾNG VIỆT SANG ASCII]
 // =========================================================================
 String sanitizeWifiLabel(const String& src) {
   String s = src;
@@ -330,12 +605,12 @@ String sanitizeWifiLabel(const String& src) {
     uint8_t c = (uint8_t)s[i];
     if (c >= 32 && c <= 126) clean += (char)c;
   }
-  if (clean.length() == 0) clean = "(Hidden/Emoji WiFi)";
+  if (clean.length() == 0) clean = "WiFi";
   return clean;
 }
 
 // =========================================================================
-// HỆ THỐNG ÂM THANH BUZZER KHÔNG CHẶN (GPIO 7)
+// [7. HỆ THỐNG ÂM THANH BUZZER KHÔNG CHẶN (GPIO 7)]
 // =========================================================================
 void initSound() {
   ledcAttach(BUZZER_PIN, 2000, 8);
@@ -351,46 +626,21 @@ void triggerNonBlockingTone(uint32_t freq, uint32_t durationMs) {
   sfxStopAtMs = millis() + durationMs;
 }
 
-void playTone(uint32_t freq, uint32_t durationMs) {
-  if (state == POWERPOINT || soundVolume <= 0 || freq == 0) {
-    ledcWriteTone(BUZZER_PIN, 0);
-    ledcWrite(BUZZER_PIN, 0);
-    return;
-  }
-  uint8_t duty = map(soundVolume, 1, 10, 25, 128);
-  ledcWriteTone(BUZZER_PIN, freq);
-  ledcWrite(BUZZER_PIN, duty);
-  if (durationMs > 0) {
-    delay(durationMs);
-    ledcWriteTone(BUZZER_PIN, 0);
-    ledcWrite(BUZZER_PIN, 0);
-  }
-}
 
-void playClickSfx() {
-  triggerNonBlockingTone(1350, 25);
-}
-
-void playEatSfx() {
+static const SoundNote eatNotes[] = {{880,22},{1320,30}};
+static const SoundNote loseNotes[] = {{440,85},{349,85},{261,160}};
+static const SoundNote winNotes[] = {{523,65},{659,65},{784,65},{1046,140}};
+const SoundNote* soundSequence = nullptr;
+uint8_t soundCount = 0, soundIndex = 0;
+void startSequence(const SoundNote* notes, uint8_t count) {
   if (state == POWERPOINT || soundVolume <= 0) return;
-  playTone(880, 22);
-  playTone(1320, 30);
+  soundSequence = notes; soundCount = count; soundIndex = 0;
+  triggerNonBlockingTone(notes[0].hz, notes[0].ms);
 }
-
-void playGameOverSfx() {
-  if (state == POWERPOINT || soundVolume <= 0) return;
-  playTone(440, 85);
-  playTone(349, 85);
-  playTone(261, 160);
-}
-
-void playWinSfx() {
-  if (state == POWERPOINT || soundVolume <= 0) return;
-  playTone(523, 65);
-  playTone(659, 65);
-  playTone(784, 65);
-  playTone(1046, 140);
-}
+void playClickSfx() { if (!soundSequence) triggerNonBlockingTone(1350,25); }
+void playEatSfx() { startSequence(eatNotes,2); }
+void playGameOverSfx() { startSequence(loseNotes,3); }
+void playWinSfx() { startSequence(winNotes,4); }
 
 static const uint16_t bgmSnake[16]    = {392, 0, 440, 0, 523, 0, 440, 0, 392, 0, 330, 0, 294, 0, 330, 0};
 static const uint16_t bgmTetris[16]   = {659, 0, 494, 523, 587, 0, 523, 494, 440, 0, 440, 523, 659, 0, 587, 523};
@@ -398,6 +648,7 @@ static const uint16_t bgmPacman[16]   = {494, 0, 988, 0, 740, 0, 622, 0, 988, 74
 static const uint16_t bgmBreakout[16] = {523, 0, 523, 587, 659, 0, 659, 587, 523, 0, 494, 440, 440, 0, 494, 523};
 
 void stopBgm() {
+  soundSequence = nullptr;
   sfxActive = false;
   ledcWriteTone(BUZZER_PIN, 0);
   ledcWrite(BUZZER_PIN, 0);
@@ -410,9 +661,13 @@ void updateBgm() {
   }
 
   uint32_t now = millis();
-
   if (sfxActive) {
-    if (now >= sfxStopAtMs) {
+    if ((int32_t)(now - sfxStopAtMs) >= 0) {
+      if (soundSequence && ++soundIndex < soundCount) {
+        triggerNonBlockingTone(soundSequence[soundIndex].hz, soundSequence[soundIndex].ms);
+        return;
+      }
+      soundSequence = nullptr;
       sfxActive = false;
       ledcWriteTone(BUZZER_PIN, 0);
       ledcWrite(BUZZER_PIN, 0);
@@ -447,7 +702,7 @@ void updateBgm() {
 }
 
 // =========================================================================
-// CẬP NHẬT INPUT HỆ THỐNG
+// [8. TỔNG HỢP INPUT PHẦN CỨNG, LASER & TAY CẦM WEB]
 // =========================================================================
 void updateInput() {
   static int prevJoyX = 0;
@@ -456,6 +711,7 @@ void updateInput() {
   uint32_t now = millis();
 
   ControlSignal hw = hwControl.poll();
+  updateGlobalLaser(hw.laserActive);
 
   joyX = (hw.moveX != 0) ? hw.moveX : webJoyX[0];
   joyY = (hw.moveY != 0) ? hw.moveY : webJoyY[0];
@@ -468,7 +724,6 @@ void updateInput() {
   if (state != POWERPOINT) {
     bool justMoved = ((joyX != 0 && prevJoyX == 0) || (joyY != 0 && prevJoyY == 0));
     bool stillHolding = ((joyX != 0 || joyY != 0) && (now - lastJoyBeepMs >= 150));
-
     if (justMoved || stillHolding) {
       lastJoyBeepMs = now;
       playClickSfx();
@@ -490,7 +745,7 @@ void updateInput() {
 }
 
 // =========================================================================
-// WEB GAME SERVER (ĐÃ FIX LỖI CÚ PHÁP TEMPLATE LITERAL JS)
+// [9. WEB SERVER TAY CẦM 2 NGƯỜI CHƠI]
 // =========================================================================
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -502,28 +757,27 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <style>
   * { box-sizing: border-box; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
   body {
-    margin: 0; background: #090d16; color: #fff; font-family: sans-serif;
+    margin: 0; background: #080c14; color: #eceff1; font-family: sans-serif;
     display: flex; flex-direction: column; justify-content: space-between;
     align-items: center; height: 100vh; padding: 14px; overflow: hidden;
   }
   .top-bar { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; width: 100%; }
   select, button.gbtn {
-    background: #1e293b; color: #f8fafc; border: 1px solid #475569;
+    background: #101528; color: #eceff1; border: 1px solid #282d50;
     padding: 8px 11px; border-radius: 10px; font-size: 13px; font-weight: bold;
   }
-  button.gbtn:active { background: #0284c7; }
+  button.gbtn:active { background: #00e5ff; color: #080c14; }
   .pad-container {
     display: flex; justify-content: space-between; align-items: center;
     width: 100%; max-width: 440px; flex: 1; padding: 10px 12px;
   }
   .ok-btn {
     width: 96px; height: 96px; border-radius: 50%;
-    background: #14532d; border: 3px solid #22c55e;
-    box-shadow: 0 0 18px rgba(34, 197, 94, 0.25);
+    background: #09261b; border: 3px solid #00e676;
+    box-shadow: 0 0 18px rgba(0, 230, 118, 0.25);
     cursor: pointer;
   }
-  .ok-btn:active { background: #22c55e; transform: scale(0.93); }
-
+  .ok-btn:active { background: #00e676; transform: scale(0.93); }
   .dpad {
     display: grid;
     grid-template-columns: 64px 64px 64px;
@@ -531,18 +785,18 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     gap: 6px;
   }
   .btn {
-    background: #1e293b; border: 2px solid #38bdf8; color: #fff;
+    background: #101528; border: 2px solid #00e5ff; color: #eceff1;
     font-size: 22px; font-weight: bold; border-radius: 16px;
     display: flex; align-items: center; justify-content: center; cursor: pointer;
   }
-  .btn:active, .btn.active { background: #38bdf8; color: #000; transform: scale(0.94); }
+  .btn:active, .btn.active { background: #00e5ff; color: #080c14; transform: scale(0.94); }
 </style>
 </head>
 <body>
   <div class="top-bar">
     <select id="playerSel">
-      <option value="0">Player 1</option>
-      <option value="1">Player 2</option>
+      <option value="0">P1</option>
+      <option value="1">P2</option>
     </select>
     <button class="gbtn" onclick="cmd('start',0)">Snake</button>
     <button class="gbtn" onclick="cmd('start',1)">Tetris</button>
@@ -553,7 +807,6 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
   <div class="pad-container">
     <div class="ok-btn" id="bOK" aria-label="Select"></div>
-
     <div class="dpad">
       <div></div>
       <div class="btn" id="bU">▲</div>
@@ -599,7 +852,6 @@ bOK.addEventListener('mousedown', (e)=>{ e.preventDefault(); sendInput(0, 0, 1);
 </html>
 )rawliteral";
 
-// Biến Snake 2 người chơi
 constexpr int SN = 15, SMAX = 90;
 struct SnakePlayer {
   bool active;
@@ -612,9 +864,7 @@ struct SnakePlayer {
 SnakePlayer snakes[2];
 int fx = 8, fy = 7;
 
-void handleWebRoot() {
-  server.send_P(200, "text/html", INDEX_HTML);
-}
+void handleWebRoot() { server.send_P(200, "text/html", INDEX_HTML); }
 
 void handleWebInput() {
   int p = constrain(server.arg("p").toInt(), 0, 1);
@@ -665,7 +915,7 @@ void stopWebServer() {
 }
 
 // =========================================================================
-// BÀN PHÍM ẢO VIRTUAL KEYBOARD + JOYSTICK
+// [10. BÀN PHÍM ẢO VIRTUAL KEYBOARD]
 // =========================================================================
 struct VkbKeyBox {
   int x, y, w, h;
@@ -684,11 +934,11 @@ void vkbDrawCallback(int x, int y, int w, int h, const char* label, bool isSpeci
   vkbRenderedKeys.push_back(box);
 
   bool activeShift = (box.label == "^" && isPressed);
-  uint16_t bg = activeShift ? BLUE : (isSpecial ? 0x2945 : 0x10A2);
-  uint16_t fg = WHITE;
+  uint16_t bg = activeShift ? CYAN : (isSpecial ? PANEL_NAVY : BG_NAVY);
+  uint16_t fg = activeShift ? BG_NAVY : WHITE;
 
   tft.fillRoundRect(x, y, w, h, 2, bg);
-  tft.drawRoundRect(x, y, w, h, 2, GRAY);
+  tft.drawRoundRect(x, y, w, h, 2, BORDER_NAVY);
 
   tft.setTextSize(1);
   tft.setTextColor(fg, bg);
@@ -709,12 +959,12 @@ void vkbDrawCallback(int x, int y, int w, int h, const char* label, bool isSpeci
 void vkbHighlightKey(int idx, bool active) {
   if (idx < 0 || idx >= (int)vkbRenderedKeys.size()) return;
   const VkbKeyBox& k = vkbRenderedKeys[idx];
-  tft.drawRoundRect(k.x, k.y, k.w, k.h, 2, active ? YELLOW : GRAY);
+  tft.drawRoundRect(k.x, k.y, k.w, k.h, 2, active ? YELLOW : BORDER_NAVY);
 }
 
 String openVirtualKeyboardWithJoystick(const String& wifiName) {
   tft.setRotation(1);
-  tft.fillScreen(BLACK);
+  tft.fillScreen(BG_NAVY);
 
   String inputStr = "";
   vkbRenderedKeys.clear();
@@ -724,18 +974,18 @@ String openVirtualKeyboardWithJoystick(const String& wifiName) {
   vkb.setMode(MODE_LOWERCASE);
   if (!vkbRenderedKeys.empty()) vkbHighlightKey(vkbSelectedIdx, true);
 
-  String safeHeader = "WiFi: " + sanitizeWifiLabel(wifiName);
+  String safeHeader = sanitizeWifiLabel(wifiName);
   if (safeHeader.length() > 25) safeHeader = safeHeader.substring(0, 23) + "..";
 
   auto redrawHeader = [&]() {
-    tft.fillRect(0, 0, 160, 36, BLACK);
+    tft.fillRect(0, 0, 160, 36, BG_NAVY);
     tft.setTextSize(1);
-    tft.setTextColor(CYAN, BLACK);
+    tft.setTextColor(CYAN, BG_NAVY);
     tft.setCursor(3, 4);
     tft.print(safeHeader);
 
     tft.drawRect(2, 16, 156, 18, WHITE);
-    tft.setTextColor(YELLOW, BLACK);
+    tft.setTextColor(YELLOW, BG_NAVY);
     tft.setCursor(5, 21);
     String shown = inputStr;
     if (shown.length() > 23) shown = shown.substring(shown.length() - 23);
@@ -811,7 +1061,7 @@ String openVirtualKeyboardWithJoystick(const String& wifiName) {
         vkb.setMode(MODE_LOWERCASE);
         if (vkbSelectedIdx >= (int)vkbRenderedKeys.size()) vkbSelectedIdx = 0;
         vkbHighlightKey(vkbSelectedIdx, true);
-      } else if (lbl == "Nhap") {
+      } else if (lbl == "OK" || lbl == "Nhap") {
         break;
       } else if (lbl == "<X") {
         if (inputStr.length() > 0) inputStr.remove(inputStr.length() - 1);
@@ -837,7 +1087,8 @@ String openVirtualKeyboardWithJoystick(const String& wifiName) {
         break;
       }
     }
-    delay(10);
+    yield();
+    delay(8);
   }
 
   tft.setRotation(0);
@@ -845,7 +1096,7 @@ String openVirtualKeyboardWithJoystick(const String& wifiName) {
 }
 
 // =========================================================================
-// LƯU TRỮ PREFERENCES & QUẢN LÝ WI-FI / WEB SERVER
+// [11. LƯU TRỮ PREFERENCES & QUẢN LÝ WI-FI]
 // =========================================================================
 void loadSettings() {
   prefs.begin("minigame", true);
@@ -857,7 +1108,6 @@ void loadSettings() {
   level[1] = constrain(prefs.getInt("tetrisLv", 1), 1, MAX_LEVEL);
   level[2] = constrain(prefs.getInt("pacmanLv", 1), 1, MAX_LEVEL);
   level[3] = constrain(prefs.getInt("breakoutLv", 1), 1, MAX_LEVEL);
-
   bgmEnabled = prefs.getBool("bgm", true);
   soundVolume = constrain(prefs.getInt("vol", 5), 0, 10);
   savedSsid = prefs.getString("ssid", "");
@@ -917,79 +1167,129 @@ void enableWifiApMode() {
 }
 
 // =========================================================================
-// GIAO THỨC ESP-NOW POWERPOINT
+// [12. GIAO THỨC ESP-NOW TRUYỀN SLIDE POWERPOINT]
 // =========================================================================
+// RX callback: validate packet, bounded copy only, no TFT drawing.
+static uint8_t currRxMap[(IMG_H * 2 + 7) / 8]; // 2 chunks per row
+static uint8_t nextRxMap[(IMG_H * 2 + 7) / 8];
+static uint8_t prevRxMap[(IMG_H * 2 + 7) / 8];
+static uint8_t textRxMap[(sizeof(rxTextBuf) + 7) / 8];
+static uint32_t currRxCount = 0, nextRxCount = 0, prevRxCount = 0, textRxCount = 0;
+static uint32_t currFrameGeneration = 0, nextFrameGeneration = 0, prevFrameGeneration = 0;
+static uint16_t textRxTotal = 0;
+static uint16_t textRxLastTotal = 0;
+static bool displayNextCache = false;
+bool displayPrevCache = false; // RIGHT can show cached next slide immediately
+
+static inline bool rxBitSet(uint8_t* map, uint32_t idx) {
+  uint8_t mask = (uint8_t)(1U << (idx & 7));
+  uint8_t& cell = map[idx >> 3];
+  bool wasSet = (cell & mask) != 0;
+  cell |= mask;
+  return !wasSet;
+}
+
 void onDataRecv(const esp_now_recv_info_t* info, const uint8_t* incomingData, int len) {
-  if (len != sizeof(DataPacket)) return;
+  if (!incomingData || len < 8 || state != POWERPOINT) return;
+  DataPacket pkt = {};
+  // Accept either fixed-size packets or compact header+payload packets.
+  memcpy(&pkt, incomingData, min((size_t)len, sizeof(pkt)));
+  if (pkt.magic != 0x5A77 || pkt.len > MAX_PAYLOAD || len < (int)(8U + pkt.len)) return;
+  // Heartbeat confirms radio link only. It updates the status dot, but never
+  // increments image/text progress.
+  if (pkt.type == 3) {
+    lastPacketMs = millis();
+    return;
+  }
 
-  DataPacket pkt;
-  memcpy(&pkt, incomingData, sizeof(DataPacket));
-  if (pkt.magic != 0x5A77) return;
-
-  lastPacketMs = millis();
-
-  if (pkt.type == 1) {
-    uint16_t row = pkt.param1;
-    uint16_t byteOffset = pkt.param2;
-    if (row < IMG_H && (byteOffset + pkt.len) <= (IMG_W * 2)) {
-      portENTER_CRITICAL_ISR(&mux);
-      uint8_t* dst = (uint8_t*)&currImgBuffer[row * IMG_W] + byteOffset;
-      memcpy(dst, pkt.data, pkt.len);
-      if (row == IMG_H - 1 && byteOffset + pkt.len == IMG_W * 2) {
-        currImgDirty = true;
-      }
-      portEXIT_CRITICAL_ISR(&mux);
+  if (pkt.type == 1 || pkt.type == 4 || pkt.type == 5) {
+    lastPacketMs = millis();
+    const uint16_t row = pkt.param1;
+    const uint16_t offset = pkt.param2;
+    const uint32_t rowBytes = IMG_W * 2U;
+    // Protocol image row is exactly 316 bytes, sent as 158-byte halves.
+    // Require these exact chunk boundaries to avoid ambiguous coverage.
+    if (row >= IMG_H || (offset != 0 && offset != 158) || pkt.len != 158) return;
+    const uint32_t base = (uint32_t)row * rowBytes + offset;
+    const uint16_t chunkId = row * 2U + (offset == 158 ? 1U : 0U);
+    portENTER_CRITICAL(&mux);
+    uint8_t* map = (pkt.type == 1) ? currRxMap : ((pkt.type == 4) ? nextRxMap : prevRxMap);
+    uint32_t* count = (pkt.type == 1) ? &currRxCount : ((pkt.type == 4) ? &nextRxCount : &prevRxCount);
+    const uint32_t total = (uint32_t)IMG_W * IMG_H * 2U;
+    const uint8_t mask = (uint8_t)(1U << (chunkId & 7U));
+    // First chunk of row 0 starts a new frame. Reset only the tiny 32-byte
+    // chunk map, rather than clearing a ~5KB byte-coverage bitmap in a lock.
+    if (chunkId == 0 && offset == 0 && *count > 0) {
+      memset(map, 0, (IMG_H * 2U + 7U) / 8U);
+      *count = 0;
+      if (pkt.type == 1) { currImgDirty = false; currFrameReady = false; ++currFrameGeneration; }
+      else if (pkt.type == 4) { nextImgDirty = false; nextFrameReady = false; ++nextFrameGeneration; }
+      else { prevImgDirty = false; prevFrameReady = false; ++prevFrameGeneration; }
     }
-  } else if (pkt.type == 4) {
-    uint16_t row = pkt.param1;
-    uint16_t byteOffset = pkt.param2;
-    if (row < IMG_H && (byteOffset + pkt.len) <= (IMG_W * 2)) {
-      portENTER_CRITICAL_ISR(&mux);
-      uint8_t* dst = (uint8_t*)&nextImgBuffer[row * IMG_W] + byteOffset;
-      memcpy(dst, pkt.data, pkt.len);
-      if (row == IMG_H - 1 && byteOffset + pkt.len == IMG_W * 2) {
-        nextImgDirty = true;
-      }
-      portEXIT_CRITICAL_ISR(&mux);
+    bool fresh = (map[chunkId >> 3] & mask) == 0;
+    map[chunkId >> 3] |= mask;
+    uint8_t* dst = (uint8_t*)((pkt.type == 1) ? currImgBuffer : ((pkt.type == 4) ? nextImgBuffer : prevImgBuffer)) + base;
+    memcpy(dst, pkt.data, pkt.len);
+    if (fresh) *count += pkt.len;
+    if (*count >= total) {
+      if (pkt.type == 1) { currImgDirty = true; currFrameReady = true; }
+      else if (pkt.type == 4) { nextImgDirty = true; nextFrameReady = true; }
+      else { prevImgDirty = true; prevFrameReady = true; }
     }
+    portEXIT_CRITICAL(&mux);
   } else if (pkt.type == 2) {
-    uint16_t offset = pkt.param1;
-    uint16_t totalLen = pkt.param2;
-    if (totalLen < sizeof(rxTextBuf) - 1 && (offset + pkt.len) <= totalLen) {
-      if (offset == 0) {
-        rxExpectedLen = totalLen;
-        rxReceivedBytes = 0;
-        memset(rxTextBuf, 0, sizeof(rxTextBuf));
-      }
-      memcpy(rxTextBuf + offset, pkt.data, pkt.len);
-      rxReceivedBytes += pkt.len;
-
-      if (rxReceivedBytes >= totalLen || (offset + pkt.len) == totalLen) {
-        rxTextBuf[totalLen] = '\0';
-        portENTER_CRITICAL_ISR(&mux);
-        memcpy(slideTextBuf, rxTextBuf, totalLen + 1);
-        textUpdated = true;
-        portEXIT_CRITICAL_ISR(&mux);
-      }
+    lastPacketMs = millis();
+    const uint16_t offset = pkt.param1;
+    const uint16_t totalLen = pkt.param2;
+    if (totalLen >= sizeof(rxTextBuf) || (uint32_t)offset + pkt.len > totalLen || pkt.len == 0) return;
+    portENTER_CRITICAL(&mux);
+    if (offset == 0 && totalLen != textRxTotal) {
+      memset(rxTextBuf, 0, sizeof(rxTextBuf));
+      memset(textRxMap, 0, sizeof(textRxMap));
+      textRxCount = 0;
+      textRxTotal = totalLen;
+    } else if (offset == 0 && textRxCount > 0) {
+      // A new transmission of same-sized text begins at offset zero.
+      memset(rxTextBuf, 0, sizeof(rxTextBuf));
+      memset(textRxMap, 0, sizeof(textRxMap));
+      textRxCount = 0;
+      textRxTotal = totalLen;
     }
+    memcpy(rxTextBuf + offset, pkt.data, pkt.len);
+    for (uint32_t i = 0; i < pkt.len; i++) if (rxBitSet(textRxMap, offset + i)) textRxCount++;
+    if (textRxCount >= totalLen) {
+      rxTextBuf[totalLen] = '\0';
+      memcpy(slideTextBuf, rxTextBuf, totalLen + 1);
+      textUpdated = true;
+    }
+    portEXIT_CRITICAL(&mux);
   }
 }
 
 void sendPptCommand(uint8_t cmdCode) {
-  if (!espNowInitialized) return;
+  if (!espNowInitialized || state != POWERPOINT) return;
   CmdPacket pkt;
   pkt.magic = 0x5A78;
   pkt.cmd = cmdCode;
   pkt.checksum = cmdCode ^ 0xAA;
+
+  if (!esp_now_is_peer_exist(c3PeerMac)) {
+    esp_now_peer_info_t peerInfo = {};
+    memcpy(peerInfo.peer_addr, c3PeerMac, 6);
+    peerInfo.channel = WIFI_CHANNEL;
+    peerInfo.ifidx = WIFI_IF_STA;
+    peerInfo.encrypt = false;
+    esp_now_add_peer(&peerInfo);
+  }
   esp_now_send(c3PeerMac, (uint8_t*)&pkt, sizeof(CmdPacket));
 }
 
 // =========================================================================
-// GIAO DIỆN ĐỒ HỌA CHUNG & MENU CHÍNH
+// [13. GIAO DIỆN ĐỒ HỌA CHUNG & MENU CHÍNH]
 // =========================================================================
 void centered(const char* s, int y, uint16_t c, uint8_t size = 1) {
   tft.setTextSize(size);
-  tft.setTextColor(c, BLACK);
+  tft.setTextColor(c, BG_NAVY);
   int16_t x1, y1;
   uint16_t tw, th;
   tft.getTextBounds(s, 0, y, &x1, &y1, &tw, &th);
@@ -999,17 +1299,20 @@ void centered(const char* s, int y, uint16_t c, uint8_t size = 1) {
 
 void drawMenuRow(int i, bool selected) {
   const char* names[] = {"SNAKE", "TETRIS", "PAC-MAN", "BREAKOUT", "POWERPOINT", "SETTING"};
-  const uint16_t rowColors[] = {GREEN, CYAN, YELLOW, ORANGE, MAGENTA, WHITE};
+  const uint16_t rowColors[] = {
+    COLOR_SNAKE, COLOR_TETRIS, COLOR_PACMAN,
+    COLOR_BREAKOUT, COLOR_POWERPOINT, COLOR_SETTING
+  };
   int y = 26 + i * 21;
   uint16_t c = rowColors[i];
 
   if (selected) {
     tft.fillRoundRect(4, y, 120, 19, 4, c);
-    tft.setTextColor(BLACK, c);
+    tft.setTextColor(BG_NAVY, c);
   } else {
-    tft.fillRoundRect(4, y, 120, 19, 4, BLACK);
+    tft.fillRoundRect(4, y, 120, 19, 4, PANEL_NAVY);
     tft.drawRoundRect(4, y, 120, 19, 4, c);
-    tft.setTextColor(c, BLACK);
+    tft.setTextColor(c, PANEL_NAVY);
   }
 
   tft.setTextSize(1);
@@ -1027,198 +1330,394 @@ void drawMenu() {
   stopBgm();
   state = MENU;
   tft.setRotation(0);
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
-  centered("MINI GAME V3", 7, CYAN, 1);
-  tft.drawFastHLine(SAFE_X, 20, SAFE_W, GRAY);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
+  centered("MINI GAME", 7, WHITE, 1);
+  tft.drawFastHLine(SAFE_X, 20, SAFE_W, BORDER_NAVY);
   for (int i = 0; i < 6; i++) drawMenuRow(i, i == menuIndex);
 }
 
 // =========================================================================
-// MỤC POWERPOINT REMOTE (ĐỒNG BỘ TRẠNG THÁI VỚI LED GPIO 8 CỦA C3)
+// [14. MỤC POWERPOINT REMOTE - TỐI ƯU BỘ NHỚ & THAO TÁC NÚT OK]
 // =========================================================================
 void drawStatusDot() {
-  uint16_t dotColor = ST77XX_RED;
-  if (millis() - lastPacketMs < 3500) {
-    if (contentMode == CONTENT_CURR_SLIDE) dotColor = ST77XX_GREEN;
-    else if (contentMode == CONTENT_TEXT) dotColor = ST77XX_CYAN;
-    else if (contentMode == CONTENT_NEXT_SLIDE) dotColor = ST77XX_YELLOW;
-  }
-
-  if (orientMode == ORIENT_LANDSCAPE) tft.fillRect(156, 1, 3, 3, dotColor);
-  else tft.fillRect(124, 1, 3, 3, dotColor);
+  uint16_t c = (lastPacketMs != 0 && millis() - lastPacketMs < 3500) ? GREEN : CORAL;
+  tft.fillRect(124, 1, 3, 3, c);
 }
 
-void drawScaledPortraitImage(const uint16_t* srcBuf, int dstX, int dstY) {
-  const int dstW = 126, dstH = 78;
-  for (int y = 0; y < dstH; y++) {
-    int srcY = (y * IMG_H) / dstH;
-    for (int x = 0; x < dstW; x++) {
-      int srcX = (x * IMG_W) / dstW;
-      portScaledBuf[y * dstW + x] = srcBuf[srcY * IMG_W + srcX];
+// Vietnamese-capable text renderer for U8g2_for_Adafruit_GFX.
+// Unifont's Vietnamese subsets cover the accented glyphs. Lines are wrapped
+// by rendered pixel width, not byte count.
+static const uint8_t* pptFontVi1 = u8g2_font_unifont_t_vietnamese1;
+static const uint8_t* pptFontVi2 = u8g2_font_unifont_t_vietnamese2;
+static const uint8_t* pptFontAscii = u8g2_font_5x8_tf;
+static char pptTextLines[220][96];
+static char pptTextSnapshot[2048];
+static uint16_t pptTextLineCount = 0;
+static uint16_t pptTextVisibleLines = 6;
+static const int PPT_TEXT_LINE_H = 18;
+
+static int pptGlyphWidth(const char* glyph, const uint8_t** chosenFont) {
+  u8g2.setFont(pptFontVi1);
+  int width = u8g2.getUTF8Width(glyph);
+  if (width > 0) {
+    if (chosenFont) *chosenFont = pptFontVi1;
+    return width;
+  }
+  u8g2.setFont(pptFontVi2);
+  width = u8g2.getUTF8Width(glyph);
+  if (width > 0) {
+    if (chosenFont) *chosenFont = pptFontVi2;
+    return width;
+  }
+  u8g2.setFont(pptFontAscii);
+  width = u8g2.getUTF8Width(glyph);
+  if (width <= 0) width = 6;
+  if (chosenFont) *chosenFont = pptFontAscii;
+  return width;
+}
+
+static uint8_t pptUtf8CharLen(uint8_t c) {
+  if (c < 0x80) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  if ((c & 0xF8) == 0xF0) return 4;
+  return 1;
+}
+
+static void buildPptTextLines(int maxWidth) {
+  memset(pptTextLines, 0, sizeof(pptTextLines));
+  pptTextLineCount = 1;
+  int lineBytes = 0;
+  int lineWidth = 0;
+  const char* p = pptTextSnapshot;
+  while (*p && pptTextLineCount < 219) {
+    if (*p == '\r') { ++p; continue; }
+    if (*p == '\n') {
+      pptTextLineCount++;
+      lineBytes = 0;
+      lineWidth = 0;
+      ++p;
+      continue;
     }
-  }
-  tft.drawRGBBitmap(dstX, dstY, portScaledBuf, dstW, dstH);
-}
 
-void renderVietnameseTextRegion(int x0, int y0, int boxW, int boxH) {
-  tft.fillRect(x0, y0, boxW, boxH, ST77XX_BLACK);
-  u8g2.setFontMode(1);
-  u8g2.setFontDirection(0);
-  u8g2.setForegroundColor(ST77XX_WHITE);
-  u8g2.setFont(u8g2_font_unifont_t_vietnamese2);
-
-  const int maxWidth = boxW - 4;
-  const int lineHeight = 14;
-  const int maxVisibleLines = max(1, (boxH - 2) / lineHeight);
-
-  String text = String(slideTextBuf);
-  if (text.length() == 0) text = "(Chờ dữ liệu slide...)";
-
-  std::vector<String> lines;
-  int start = 0;
-  while (start < (int)text.length()) {
-    int nlPos = text.indexOf('\n', start);
-    String paragraph = (nlPos == -1) ? text.substring(start) : text.substring(start, nlPos);
-    start = (nlPos == -1) ? text.length() : nlPos + 1;
-
-    paragraph.trim();
-    if (paragraph.length() == 0) continue;
-
-    String currentLine = "";
-    int wordStart = 0;
-    while (wordStart < (int)paragraph.length()) {
-      int spacePos = paragraph.indexOf(' ', wordStart);
-      String word = (spacePos == -1) ? paragraph.substring(wordStart) : paragraph.substring(wordStart, spacePos);
-      wordStart = (spacePos == -1) ? paragraph.length() : spacePos + 1;
-
-      String testLine = (currentLine.length() == 0) ? word : (currentLine + " " + word);
-      if (u8g2.getUTF8Width(testLine.c_str()) <= maxWidth) {
-        currentLine = testLine;
-      } else {
-        if (currentLine.length() > 0) lines.push_back(currentLine);
-        currentLine = word;
-      }
+    uint8_t n = pptUtf8CharLen((uint8_t)*p);
+    if (n > 4) n = 1;
+    char glyph[5] = {0,0,0,0,0};
+    for (uint8_t i = 0; i < n && p[i]; i++) glyph[i] = p[i];
+    const uint8_t* f = nullptr;
+    int gw = pptGlyphWidth(glyph, &f);
+    if (lineBytes > 0 && lineWidth + gw > maxWidth) {
+      pptTextLineCount++;
+      lineBytes = 0;
+      lineWidth = 0;
     }
-    if (currentLine.length() > 0) lines.push_back(currentLine);
+    if (lineBytes + n >= sizeof(pptTextLines[0])) {
+      pptTextLineCount++;
+      lineBytes = 0;
+      lineWidth = 0;
+    }
+    if (pptTextLineCount >= 219) break;
+    memcpy(&pptTextLines[pptTextLineCount - 1][lineBytes], glyph, n);
+    lineBytes += n;
+    pptTextLines[pptTextLineCount - 1][lineBytes] = '\0';
+    lineWidth += gw;
+    p += n;
   }
+  // Keep empty lines for explicit paragraph breaks; ensure the buffer ends
+  // with a valid visible line even when the source text is empty.
+}
 
-  totalWrappedLines = (int)lines.size();
-  int maxScroll = max(0, totalWrappedLines - maxVisibleLines);
-  if (textScrollLine > maxScroll) textScrollLine = maxScroll;
-  if (textScrollLine < 0) textScrollLine = 0;
-
-  int yCursor = y0 + 13;
-  for (int i = textScrollLine; i < min(totalWrappedLines, textScrollLine + maxVisibleLines); i++) {
-    u8g2.setCursor(x0 + 2, yCursor);
-    u8g2.print(lines[i]);
-    yCursor += lineHeight;
+static void drawPptUtf8Line(const char* line, int x, int baseline, uint16_t color) {
+  u8g2.setForegroundColor(color);
+  const char* p = line;
+  while (*p) {
+    uint8_t n = pptUtf8CharLen((uint8_t)*p);
+    char glyph[5] = {0,0,0,0,0};
+    for (uint8_t i = 0; i < n && p[i]; i++) glyph[i] = p[i];
+    const uint8_t* f = nullptr;
+    int gw = pptGlyphWidth(glyph, &f);
+    u8g2.setFont(f);
+    u8g2.drawUTF8(x, baseline, glyph);
+    x += gw;
+    p += n;
   }
 }
 
-void renderPptFullScreen() {
-  tft.fillScreen(ST77XX_BLACK);
-  if (orientMode == ORIENT_LANDSCAPE) {
-    if (contentMode == CONTENT_CURR_SLIDE) tft.drawRGBBitmap(1, 1, currImgBuffer, IMG_W, IMG_H);
-    else if (contentMode == CONTENT_NEXT_SLIDE) tft.drawRGBBitmap(1, 1, nextImgBuffer, IMG_W, IMG_H);
-    else renderVietnameseTextRegion(1, 1, 158, 126);
-  } else {
-    drawScaledPortraitImage(currImgBuffer, 1, 1);
-    tft.drawFastHLine(1, 80, 126, 0x4208);
-    if (contentMode == CONTENT_NEXT_SLIDE) drawScaledPortraitImage(nextImgBuffer, 1, 81);
-    else renderVietnameseTextRegion(1, 81, 126, 78);
+static void getDashboardField(const char* src, const char* key, char* out, size_t outSize) {
+  out[0] = '\0'; if (!outSize) return;
+  char needle[32]; snprintf(needle, sizeof(needle), "%s=", key);
+  const char* p = strstr(src, needle); if (!p) return;
+  p += strlen(needle); const char* e = strchr(p, '\n');
+  size_t n = e ? (size_t)(e-p) : strlen(p); if (n >= outSize) n=outSize-1;
+  memcpy(out,p,n); out[n]='\0';
+}
+static void drawDashboardText(const char* txt, int x, int baseline, int maxPixels, uint16_t color) {
+  // Truncate by actual glyph pixels (not UTF-8 bytes) so Vietnamese accents
+  // never get cut in half and text cannot run into the screen edge.
+  char safe[160]; size_t out=0; int used=0;
+  const char* p=txt;
+  while (*p && out < sizeof(safe)-5) {
+    uint8_t n=pptUtf8CharLen((uint8_t)*p); if(n>4) n=1;
+    char glyph[5]={0,0,0,0,0};
+    for(uint8_t i=0;i<n && p[i];i++) glyph[i]=p[i];
+    int gw=pptGlyphWidth(glyph,nullptr);
+    if(used+gw>maxPixels) break;
+    memcpy(safe+out,glyph,n); out+=n; used+=gw; p+=n;
   }
+  safe[out]='\0';
+  drawPptUtf8Line(safe,x,baseline,color);
+}
+static bool pptBatch = false;
+static uint32_t pptShownSeconds = UINT32_MAX;
+static int pptShownIndex = -1, pptShownTotal = -1, pptShownStatus = -1;
+static Adafruit_GFX& pptSurface() {
+  return gameCanvas && gameCanvas->getBuffer() ? static_cast<Adafruit_GFX&>(*gameCanvas) : static_cast<Adafruit_GFX&>(tft);
+}
+static void pptFlushRows(int y, int h) {
+  if (!pptBatch && gameCanvas && gameCanvas->getBuffer())
+    tft.drawRGBBitmap(0, y, gameCanvas->getBuffer() + y * W, W, h);
+}
+static void drawCenteredText(const char* text, int y, uint8_t size, uint16_t color) {
+  pptSurface().setTextSize(size);
+  pptSurface().setTextColor(color, BG_NAVY);
+  int16_t x1, y1; uint16_t w, h;
+  pptSurface().getTextBounds(text, 0, y, &x1, &y1, &w, &h);
+  int x = ((int)pptSurface().width() - (int)w) / 2 - x1;
+  pptSurface().setCursor(x, y);
+  pptSurface().print(text);
+}
+
+static uint32_t pptElapsedSeconds() {
+  uint32_t elapsed = pptTimerAccumulatedMs;
+  if (pptTimerRunning) elapsed += millis() - pptTimerStartMs;
+  return elapsed / 1000UL;
+}
+
+static void drawPptClockOnly() {
+  uint32_t seconds = pptElapsedSeconds();
+  if (!pptBatch && seconds == pptShownSeconds) return;
+  pptShownSeconds = seconds;
+  uint32_t hh = seconds / 3600UL;
+  uint32_t mm = (seconds / 60UL) % 60UL;
+  uint32_t ss = seconds % 60UL;
+  char timer[16];
+  snprintf(timer, sizeof(timer), "%02lu:%02lu:%02lu", (unsigned long)hh,
+           (unsigned long)mm, (unsigned long)ss);
+  // Chỉ xóa khu vực clock, không fillScreen, tránh nháy TFT mỗi giây.
+  pptSurface().fillRect(0, 34, pptSurface().width(), 28, BG_NAVY);
+  drawCenteredText(timer, 39, 2, WHITE);
+  pptFlushRows(34, 28);
+}
+
+static void drawPptTimerStatus() {
+  uint32_t elapsedMs = pptTimerAccumulatedMs;
+  if (pptTimerRunning) elapsedMs += millis() - pptTimerStartMs;
+  int status = pptTimerRunning ? 2 : (elapsedMs ? 1 : 0);
+  if (!pptBatch && status == pptShownStatus) return;
+  pptShownStatus = status;
+  const char* label = pptTimerRunning ? "RUNNING" : (elapsedMs ? "PAUSED" : "READY");
+  pptSurface().fillRect(0, 63, pptSurface().width(), 15, BG_NAVY);
+  drawCenteredText(label, 66, 1, pptTimerRunning ? GREEN : YELLOW);
+  pptFlushRows(63, 15);
+}
+
+static void drawPptSlideArea() {
+  if (!pptBatch && pptShownIndex == pptSlideIndex && pptShownTotal == pptSlideTotal) return;
+  pptShownIndex = pptSlideIndex; pptShownTotal = pptSlideTotal;
+  pptSurface().fillRect(0, 82, pptSurface().width(), 78, BG_NAVY);
+  char slideLabel[24];
+  snprintf(slideLabel, sizeof(slideLabel), "%d / %d", max(0, pptSlideIndex), max(0, pptSlideTotal));
+  drawCenteredText(slideLabel, 91, 2, CYAN);
+  drawCenteredText("CURRENT SLIDE", 111, 1, MUTED_SLATE);
+
+  const int barW = 112, barH = 9;
+  const int barX = (pptSurface().width() - barW) / 2, barY = 127;
+  pptSurface().drawRoundRect(barX, barY, barW, barH, 3, MUTED_SLATE);
+  int total = max(1, pptSlideTotal);
+  int current = constrain(pptSlideIndex, 0, total);
+  int fillW = (barW - 4) * current / total;
+  if (fillW > 0) pptSurface().fillRoundRect(barX + 2, barY + 2, fillW, barH - 4, 2, CYAN);
+  drawCenteredText("< PREV       NEXT >", 139, 1, WHITE);
+  drawCenteredText("HOLD OK 5S:BACK", 151, 1, WHITE);
+  pptFlushRows(82, 78);
+}
+
+static void drawPptTimerScreen() {
+  // Full draw only on mode entry. Subsequent clock ticks redraw small regions.
+  pptBatch = true;
+  pptSurface().fillScreen(BG_NAVY);
+  pptSurface().setTextWrap(false);
+  drawCenteredText("PRESENTATION TIMER", 2, 1, CYAN);
+  drawCenteredText("UP:RESET DOWN:RUN", 13, 1, WHITE);
+  pptSurface().drawFastHLine(8, 23, pptSurface().width() - 16, BORDER_NAVY);
+  drawPptClockOnly();
+  drawPptTimerStatus();
+  pptSurface().drawFastHLine(8, 80, pptSurface().width() - 16, BORDER_NAVY);
+  drawPptSlideArea();
+  pptBatch = false;
+  pptFlushRows(0, H);
   drawStatusDot();
 }
 
-void pptSinglePress() {
-  if (orientMode == ORIENT_LANDSCAPE) {
-    contentMode = (contentMode == CONTENT_CURR_SLIDE) ? CONTENT_TEXT : CONTENT_CURR_SLIDE;
-    textScrollLine = 0;
+void renderPptFullScreen() { drawPptTimerScreen(); }
+
+static void pptToggleTimer() {
+  const uint32_t now = millis();
+  if (pptTimerRunning) {
+    pptTimerAccumulatedMs += now - pptTimerStartMs;
+    pptTimerRunning = false;
   } else {
-    contentMode = CONTENT_TEXT;
-    textScrollLine = 0;
+    pptTimerStartMs = now;
+    pptTimerRunning = true;
   }
-  renderPptFullScreen();
+  drawPptClockOnly();
+  drawPptTimerStatus();
+  Serial.printf("[PPT V8] DOWN -> %s\n", pptTimerRunning ? "RUNNING" : "PAUSED");
 }
 
-void pptDoublePress() {
-  if (orientMode == ORIENT_LANDSCAPE) {
-    contentMode = (contentMode == CONTENT_NEXT_SLIDE) ? CONTENT_CURR_SLIDE : CONTENT_NEXT_SLIDE;
-  } else {
-    contentMode = CONTENT_NEXT_SLIDE;
-  }
-  renderPptFullScreen();
+static void pptResetTimer() {
+  pptTimerRunning = false;
+  pptTimerAccumulatedMs = 0;
+  pptTimerStartMs = 0;
+  drawPptClockOnly();
+  drawPptTimerStatus();
 }
 
-void pptLongPress() {
-  if (orientMode == ORIENT_LANDSCAPE) {
-    orientMode = ORIENT_PORTRAIT;
-    tft.setRotation(0);
-    contentMode = CONTENT_TEXT;
-    textScrollLine = 0;
-  } else {
-    orientMode = ORIENT_LANDSCAPE;
-    tft.setRotation(1);
-    contentMode = CONTENT_CURR_SLIDE;
+
+
+void pptToggleOrientation1s() { /* Presenter is portrait-locked */ }
+
+// Image snapshot: lock only one row at a time so ESP-NOW callbacks are not
+// blocked for a 39.7 KB copy. If a new frame begins during the copy, generation
+// changes and the snapshot is discarded instead of drawing mixed/striped data.
+static uint16_t pptDrawImage[IMG_W * IMG_H];
+static bool copyImageSnapshot(uint8_t slot, uint32_t &received) {
+  uint32_t generation = 0;
+  bool ready = false;
+  portENTER_CRITICAL(&mux);
+  ready = (slot == 1) ? nextFrameReady : ((slot == 2) ? prevFrameReady : currFrameReady);
+  received = (slot == 1) ? nextRxCount : ((slot == 2) ? prevRxCount : currRxCount);
+  generation = (slot == 1) ? nextFrameGeneration : ((slot == 2) ? prevFrameGeneration : currFrameGeneration);
+  portEXIT_CRITICAL(&mux);
+  if (!ready) return false;
+  uint16_t *src = (slot == 1) ? nextImgBuffer : ((slot == 2) ? prevImgBuffer : currImgBuffer);
+  for (uint16_t y = 0; y < IMG_H; ++y) {
+    portENTER_CRITICAL(&mux);
+    memcpy(pptDrawImage + (uint32_t)y * IMG_W, src + (uint32_t)y * IMG_W, IMG_W * sizeof(uint16_t));
+    portEXIT_CRITICAL(&mux);
   }
-  renderPptFullScreen();
+  portENTER_CRITICAL(&mux);
+  bool stillValid = ((slot == 1) ? nextFrameReady : ((slot == 2) ? prevFrameReady : currFrameReady)) &&
+                    (generation == ((slot == 1) ? nextFrameGeneration : ((slot == 2) ? prevFrameGeneration : currFrameGeneration)));
+  portEXIT_CRITICAL(&mux);
+  return stillValid;
+}
+
+static void updatePptProgress(ContentMode mode, uint32_t received, uint32_t total, bool clearScreen) {
+  const int bx = 8, by = 46, bw = 144, bh = 14;
+  uint32_t pct = total ? (received * 100UL / total) : 0;
+  if (pct > 100) pct = 100;
+  if (clearScreen) {
+    tft.fillScreen(BG_NAVY);
+    tft.setTextWrap(false);
+    tft.setTextColor(WHITE, BG_NAVY);
+    tft.setTextSize(1);
+    tft.setCursor(8, 18);
+    tft.print(mode == CONTENT_NEXT_SLIDE ? "NEXT SLIDE" : (mode == CONTENT_TEXT ? "TEXT DATA" : "POWERPOINT"));
+    tft.drawRoundRect(bx, by, bw, bh, 3, CYAN);
+  }
+  tft.fillRect(bx + 1, by + 1, bw - 2, bh - 2, BG_NAVY);
+  int fillW = (bw - 4) * pct / 100UL;
+  if (fillW > 0) tft.fillRoundRect(bx + 2, by + 2, fillW, bh - 4, 2, CYAN);
+  tft.fillRect(8, 70, 144, 30, BG_NAVY);
+  tft.setTextColor(WHITE, BG_NAVY);
+  tft.setTextSize(1);
+  tft.setCursor(8, 76);
+  tft.print(pct); tft.print("%");
+  tft.setCursor(8, 92);
+  tft.print(received / 1024UL); tft.print(" / "); tft.print(total / 1024UL); tft.print(" KB");
+  tft.setTextWrap(true);
+}
+
+static void drawPptProgress(ContentMode mode, uint32_t received, uint32_t total) {
+  updatePptProgress(mode, received, total, true);
 }
 
 void startPowerPoint() {
   state = POWERPOINT;
+  pptPreviousKey = hwControl.ladderKey();
+  pptPendingNext = 0;
+  pptWaitRelease = true;
+  Serial.println("[PPT V8] Calibrated RIGHT=4 OK=5; legacy mapping ignored");
+  pptOkArmed = false;
+  pptOkPressedAt = 0;
   stopBgm();
-  orientMode = ORIENT_LANDSCAPE;
-  contentMode = CONTENT_CURR_SLIDE;
-  tft.setRotation(1);
-  tft.fillScreen(ST77XX_BLACK);
+  orientMode = ORIENT_PORTRAIT;
+  contentMode = CONTENT_TEXT; // Minimal timer + slide count, portrait
+  tft.setRotation(0); // Portrait, like the mini-games
 
+  portENTER_CRITICAL(&mux);
   memset(currImgBuffer, 0, sizeof(currImgBuffer));
   memset(nextImgBuffer, 0, sizeof(nextImgBuffer));
-  strcpy(slideTextBuf, "Đang kết nối máy tính...\n(Nhấn giữ >2s để thoát)");
-  currImgDirty = false;
-  nextImgDirty = false;
-  textUpdated = false;
+  memset(prevImgBuffer, 0, sizeof(prevImgBuffer));
+  memset(slideTextBuf, 0, sizeof(slideTextBuf));
+  strcpy(slideTextBuf, "Waiting for slide...");
+  currImgDirty = nextImgDirty = textUpdated = false;
+  currFrameReady = nextFrameReady = prevFrameReady = false;
+  memset(currRxMap, 0, sizeof(currRxMap));
+  memset(nextRxMap, 0, sizeof(nextRxMap));
+  memset(prevRxMap, 0, sizeof(prevRxMap));
+  memset(textRxMap, 0, sizeof(textRxMap));
+  currRxCount = nextRxCount = prevRxCount = textRxCount = 0;
+  currFrameGeneration = nextFrameGeneration = prevFrameGeneration = 0;
+  displayNextCache = false; displayPrevCache = false;
+  textRxTotal = 0;
+  portEXIT_CRITICAL(&mux);
   lastPacketMs = 0;
+  textScrollLine = 0;
+  totalWrappedLines = 0;
+  pptTextVisibleLines = 6;
+  pptSlideIndex = 0; pptSlideTotal = 0;
+  pptTimerRunning = false; pptTimerAccumulatedMs = 0; pptTimerStartMs = 0; pptLastUiTick = millis();
 
   stopWebServer();
   WiFi.softAPdisconnect(true);
   WiFi.disconnect(true);
-  delay(30);
+  delay(40);
   WiFi.mode(WIFI_STA);
-  delay(30);
+  delay(40);
   esp_wifi_set_ps(WIFI_PS_NONE);
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
   esp_wifi_set_promiscuous(false);
 
   if (espNowInitialized) {
+    esp_now_unregister_recv_cb();
     esp_now_deinit();
     espNowInitialized = false;
   }
-
   if (esp_now_init() == ESP_OK) {
     espNowInitialized = true;
     esp_now_register_recv_cb(onDataRecv);
-
     esp_now_peer_info_t peerInfo = {};
     memcpy(peerInfo.peer_addr, c3PeerMac, 6);
     peerInfo.channel = WIFI_CHANNEL;
     peerInfo.ifidx = WIFI_IF_STA;
     peerInfo.encrypt = false;
-    esp_now_add_peer(&peerInfo);
-
-    // Gửi ngay gói PONG để LED GPIO 8 của C3 nhận diện S3 tức thì
+    if (!esp_now_is_peer_exist(c3PeerMac)) esp_now_add_peer(&peerInfo);
     sendPptCommand(3);
   }
-
   renderPptFullScreen();
 }
 
 void stopPowerPoint() {
+  state = MENU;
   if (espNowInitialized) {
+    esp_now_unregister_recv_cb();
     esp_now_deinit();
     espNowInitialized = false;
+    delay(20);
   }
   if (currentWifiSubMode == WIFI_STA_MODE) enableWifiStaMode();
   else if (currentWifiSubMode == WIFI_AP_MODE) enableWifiApMode();
@@ -1227,109 +1726,112 @@ void stopPowerPoint() {
 }
 
 void runPowerPoint() {
-  static unsigned long lastMoveMs = 0;
-  static bool btnPressed = false;
-  static bool longPressHandled = false;
-  static bool exitHandled = false;
-  static unsigned long btnDownMs = 0;
-  static uint8_t clickCount = 0;
-  static unsigned long firstReleaseMs = 0;
-  static unsigned long lastDotMs = 0;
-  static unsigned long lastPongMs = 0;
+  static uint32_t lastPongMs = 0, lastDotMs = 0;
+  static uint32_t lastProgressDraw = 0;
+  static uint32_t lastProgressCount = 0;
+  const uint32_t now = millis();
 
-  unsigned long now = millis();
+  ControlSignal ctrl = hwControl.poll();
+  updateGlobalLaser(ctrl.laserActive);
 
-  // Gửi nhịp tim PONG mỗi 1.5s để duy trì trạng thái LED GPIO 8 sáng đứng trên C3
   if (now - lastPongMs >= 1500) {
     lastPongMs = now;
     sendPptCommand(3);
   }
 
-  bool rawBtn = hwControl.readRawSelectButton();
-
-  if (rawBtn && !btnPressed) {
-    btnPressed = true;
-    longPressHandled = false;
-    exitHandled = false;
-    btnDownMs = now;
-  } else if (rawBtn && btnPressed) {
-    unsigned long held = now - btnDownMs;
-    if (held >= 2200 && !exitHandled) {
-      exitHandled = true;
-      clickCount = 0;
-      stopPowerPoint();
-      playClickSfx();
-      return;
-    } else if (held >= 550 && !longPressHandled) {
-      longPressHandled = true;
-      clickCount = 0;
-      pptLongPress();
-    }
-  } else if (!rawBtn && btnPressed) {
-    btnPressed = false;
-    if (!longPressHandled && !exitHandled) {
-      unsigned long holdMs = now - btnDownMs;
-      if (holdMs > 20 && holdMs < 550) {
-        clickCount++;
-        if (clickCount == 1) firstReleaseMs = now;
-        else if (clickCount == 2) { clickCount = 0; pptDoublePress(); }
-      }
-    }
+  // Only the physical ladder dispatcher can send NEXT. Defer NEXT until
+  // release; cancel it if the debounced key changes before release.
+  const int rawKey = hwControl.ladderKey();
+  const uint32_t keyNow = millis();
+  const int key = rawKey;
+  // Cancel a pending NEXT if ADC leaves the RIGHT band before true release.
+  const int adc = hwControl.adcMedian();
+  if (pptPendingNext && adc > 2189 && adc < 3507) pptPendingNext = 0;
+  static uint32_t lastAdcLog = 0;
+  if (key != pptPreviousKey || (key != 0 && keyNow - lastAdcLog >= 500)) {
+    Serial.printf("[PPT V8 KEY] ADC=%d RAW=%d LOGICAL=%d\n", hwControl.adcMedian(), rawKey, key);
+    lastAdcLog = keyNow;
   }
-
-  if (clickCount == 1 && (now - firstReleaseMs > 320)) {
-    clickCount = 0;
-    pptSinglePress();
-  }
-
-  if (now - lastMoveMs >= 240) {
-    int rawX = hwControl.readRawX();
-    int rawY = hwControl.readRawY();
-    int navAxis = (orientMode == ORIENT_LANDSCAPE) ? rawY : rawX;
-    int scrollAxis = (orientMode == ORIENT_LANDSCAPE) ? rawX : (4095 - rawY);
-
-    if (navAxis < 700) {
-      lastMoveMs = now;
-      sendPptCommand(2);
-    } else if (navAxis > 3400) {
-      lastMoveMs = now;
+  if (key == 0) {
+    if (pptPendingNext && pptPreviousKey == 4) {
       sendPptCommand(1);
-    } else if (contentMode == CONTENT_TEXT) {
-      int visibleLines = (orientMode == ORIENT_LANDSCAPE) ? 8 : 5;
-      if (scrollAxis < 700 && textScrollLine > 0) {
-        lastMoveMs = now;
-        textScrollLine--;
-        renderPptFullScreen();
-      } else if (scrollAxis > 3400 && textScrollLine < max(0, totalWrappedLines - visibleLines)) {
-        lastMoveMs = now;
-        textScrollLine++;
-        renderPptFullScreen();
-      }
+      Serial.println("[PPT V8] RIGHT release -> NEXT");
+    }
+    pptPendingNext = 0;
+    pptWaitRelease = false;
+    pptOkArmed = false;
+  } else if (!pptWaitRelease && pptPreviousKey == 0) {
+    pptWaitRelease = true;
+    switch (key) {
+      case 1: sendPptCommand(2); break;
+      case 2: pptResetTimer(); break;
+      case 3: pptToggleTimer(); break;
+      case 4: pptPendingNext = 1; break;
+      case 5: pptOkPressedAt = keyNow; pptOkArmed = true; break;
     }
   }
+  if (key != 4) pptPendingNext = 0;
+  if (key != 5) pptOkArmed = false;
+  if (key == 5 && pptOkArmed && keyNow - pptOkPressedAt >= PPT_OK_HOLD_MS) {
+    pptOkArmed = false;
+    pptPendingNext = 0;
+    pptMenuReleaseGuard = true;
+    Serial.println("[PPT V8] OK HOLD 5S -> MENU");
+    setLaser(false); stopPowerPoint(); return;
+  }
+  pptPreviousKey = key;
 
-  if (currImgDirty) {
-    currImgDirty = false;
-    if (orientMode == ORIENT_PORTRAIT || contentMode == CONTENT_CURR_SLIDE) renderPptFullScreen();
+  bool currDirty, nextDirty, txtDirty;
+  portENTER_CRITICAL(&mux);
+  currDirty = currImgDirty; currImgDirty = false;
+  nextDirty = nextImgDirty; nextImgDirty = false;
+  txtDirty = textUpdated; textUpdated = false;
+  portEXIT_CRITICAL(&mux);
+
+  if (txtDirty) {
+    char snap[2048], idx[16], tot[16];
+    portENTER_CRITICAL(&mux); memcpy(snap, slideTextBuf, sizeof(snap)); snap[sizeof(snap)-1]='\0'; portEXIT_CRITICAL(&mux);
+    getDashboardField(snap, "INDEX", idx, sizeof(idx));
+    getDashboardField(snap, "TOTAL", tot, sizeof(tot));
+    if (idx[0]) pptSlideIndex = atoi(idx);
+    if (tot[0]) pptSlideTotal = atoi(tot);
+    drawPptSlideArea();
   }
-  if (nextImgDirty) {
-    nextImgDirty = false;
-    if (contentMode == CONTENT_NEXT_SLIDE) renderPptFullScreen();
+  // Update the stopwatch display once per second without touching slide state.
+  if (now - pptLastUiTick >= 100) { pptLastUiTick = now; drawPptClockOnly(); }
+
+  // Throttled progress refresh; never redraw the whole screen for each packet.
+  uint32_t progressCount, progressTotal;
+  bool frameReady = false;
+  portENTER_CRITICAL(&mux);
+  if (contentMode == CONTENT_TEXT) {
+    progressCount = textRxCount;
+    progressTotal = textRxTotal ? textRxTotal : 1;
+  } else {
+    bool progressUsesNext = (contentMode == CONTENT_NEXT_SLIDE) || displayNextCache;
+    progressCount = progressUsesNext ? nextRxCount : currRxCount;
+    progressTotal = (uint32_t)IMG_W * IMG_H * 2U;
+    frameReady = progressUsesNext ? nextFrameReady : currFrameReady;
   }
-  if (textUpdated) {
-    textUpdated = false;
-    textScrollLine = 0;
-    if (contentMode == CONTENT_TEXT) renderPptFullScreen();
+  portEXIT_CRITICAL(&mux);
+  if (false && contentMode != CONTENT_TEXT && !frameReady &&
+      progressCount != lastProgressCount && now - lastProgressDraw >= 180) {
+    lastProgressCount = progressCount;
+    lastProgressDraw = now;
+    updatePptProgress(contentMode, progressCount, progressTotal, false);
+    drawStatusDot();
   }
 
   if (now - lastDotMs > 200) {
     lastDotMs = now;
-    drawStatusDot();
+    static int lastDotState = -1;
+    int connected = lastPacketMs != 0 && now - lastPacketMs < 3500;
+    if (connected != lastDotState) { lastDotState = connected; drawStatusDot(); }
   }
 }
 
 // =========================================================================
-// MỤC SETTING (WIFI / SOUND / RESET / BACK TO MENU)
+// [15. MỤC SETTING] - WIFI / SOUND / RESET / BACK
 // =========================================================================
 void resetEverything() {
   prefs.begin("minigame", false);
@@ -1350,18 +1852,18 @@ void resetEverything() {
 }
 
 void drawSettingRow(int i, bool selected) {
-  const char* labels[] = {"WIFI", "SOUND", "RESET x5", "BACK TO MENU"};
-  const uint16_t colors[] = {CYAN, GREEN, RED, WHITE};
+  const char* labels[] = {"WIFI", "SOUND", "RESET", "BACK"};
+  const uint16_t colors[] = {CYAN, GREEN, ORANGE, WHITE};
   int y = 30 + i * 28;
   uint16_t c = colors[i];
 
   if (selected) {
     tft.fillRoundRect(4, y, 120, 23, 4, c);
-    tft.setTextColor(BLACK, c);
+    tft.setTextColor(BG_NAVY, c);
   } else {
-    tft.fillRoundRect(4, y, 120, 23, 4, BLACK);
+    tft.fillRoundRect(4, y, 120, 23, 4, PANEL_NAVY);
     tft.drawRoundRect(4, y, 120, 23, 4, c);
-    tft.setTextColor(c, BLACK);
+    tft.setTextColor(c, PANEL_NAVY);
   }
 
   tft.setTextSize(1);
@@ -1378,10 +1880,10 @@ void drawSettingRow(int i, bool selected) {
 void drawSettingMenu() {
   state = SETTING;
   tft.setRotation(0);
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
   centered("SETTING", 7, WHITE, 1);
-  tft.drawFastHLine(SAFE_X, 20, SAFE_W, GRAY);
+  tft.drawFastHLine(SAFE_X, 20, SAFE_W, BORDER_NAVY);
   for (int i = 0; i < 4; i++) drawSettingRow(i, i == settingIndex);
 }
 
@@ -1417,11 +1919,11 @@ void runSettingMenu() {
 }
 
 // =========================================================================
-// MỤC SETTING -> WIFI
+// [16. MỤC SETTING -> WIFI]
 // =========================================================================
 void drawWifiStatusBox() {
-  tft.fillRect(4, 92, 120, 64, BLACK);
-  tft.drawFastHLine(4, 91, 120, GRAY);
+  tft.fillRect(4, 92, 120, 64, BG_NAVY);
+  tft.drawFastHLine(4, 91, 120, BORDER_NAVY);
 
   u8g2.setFontMode(1);
   u8g2.setFontDirection(0);
@@ -1432,33 +1934,33 @@ void drawWifiStatusBox() {
     return s;
   };
 
-  String stText = "STATUS: ";
-  String nameText = "NAME: ";
-  String passText = "PASS: ";
+  String stText = "ST: ";
+  String nameText = "ID: ";
+  String passText = "PW: ";
   String ipText = "IP: ";
 
   if (currentWifiSubMode == WIFI_STA_MODE) {
     if (WiFi.status() == WL_CONNECTED) {
-      stText += "OK (2P WEB ON)";
+      stText += "CONNECTED";
       nameText += sanitizeWifiLabel(WiFi.SSID());
-      passText += (savedPass.length() > 0 ? savedPass : "(None)");
+      passText += (savedPass.length() > 0 ? savedPass : "-");
       ipText += WiFi.localIP().toString();
     } else {
-      stText += "CONNECTING...";
-      nameText += (savedSsid.length() > 0 ? sanitizeWifiLabel(savedSsid) : "---");
-      passText += (savedPass.length() > 0 ? savedPass : "---");
+      stText += "CONNECTING";
+      nameText += (savedSsid.length() > 0 ? sanitizeWifiLabel(savedSsid) : "-");
+      passText += (savedPass.length() > 0 ? savedPass : "-");
       ipText += "0.0.0.0";
     }
   } else if (currentWifiSubMode == WIFI_AP_MODE) {
-    stText += "AP (2P WEB ON)";
+    stText += "AP ACTIVE";
     nameText += String(apSsid);
     passText += String(apPass);
     ipText += WiFi.softAPIP().toString();
   } else {
     stText += "OFF";
-    nameText += "---";
-    passText += "---";
-    ipText += "---";
+    nameText += "-";
+    passText += "-";
+    ipText += "-";
   }
 
   u8g2.setForegroundColor(GREEN);
@@ -1475,18 +1977,18 @@ void drawWifiStatusBox() {
 }
 
 void drawWifiRow(int i, bool selected) {
-  const char* opts[] = {"WIFI (SCAN & PASS)", "ACCESS POINT", "BACK TO SETTING"};
+  const char* opts[] = {"SCAN WIFI", "ACCESS POINT", "BACK"};
   const uint16_t cols[] = {CYAN, YELLOW, WHITE};
   int y = 22 + i * 22;
   uint16_t c = cols[i];
 
   if (selected) {
     tft.fillRoundRect(4, y, 120, 20, 4, c);
-    tft.setTextColor(BLACK, c);
+    tft.setTextColor(BG_NAVY, c);
   } else {
-    tft.fillRoundRect(4, y, 120, 20, 4, BLACK);
+    tft.fillRoundRect(4, y, 120, 20, 4, PANEL_NAVY);
     tft.drawRoundRect(4, y, 120, 20, 4, c);
-    tft.setTextColor(c, BLACK);
+    tft.setTextColor(c, PANEL_NAVY);
   }
   tft.setTextSize(1);
   tft.setCursor(8, y + 6);
@@ -1496,10 +1998,10 @@ void drawWifiRow(int i, bool selected) {
 void drawWifiMenu() {
   state = SET_WIFI;
   tft.setRotation(0);
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
-  centered("WIFI SETTING", 6, CYAN, 1);
-  tft.drawFastHLine(SAFE_X, 18, SAFE_W, GRAY);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
+  centered("WIFI", 6, CYAN, 1);
+  tft.drawFastHLine(SAFE_X, 18, SAFE_W, BORDER_NAVY);
   for (int i = 0; i < 3; i++) drawWifiRow(i, i == wifiMenuIndex);
   drawWifiStatusBox();
 }
@@ -1509,19 +2011,19 @@ void drawScanListItem(int itemIdx, int visibleRow, bool sel) {
   int y = 22 + visibleRow * 21;
   bool isBackRow = (itemIdx == totalItems - 1);
 
-  uint16_t borderCol = isBackRow ? YELLOW : GRAY;
-  uint16_t fillCol = sel ? (isBackRow ? YELLOW : CYAN) : BLACK;
+  uint16_t borderCol = isBackRow ? YELLOW : BORDER_NAVY;
+  uint16_t fillCol = sel ? (isBackRow ? YELLOW : CYAN) : PANEL_NAVY;
 
   tft.fillRoundRect(4, y, 120, 19, 3, fillCol);
   if (!sel) tft.drawRoundRect(4, y, 120, 19, 3, borderCol);
 
   tft.setTextSize(1);
   if (isBackRow) {
-    tft.setTextColor(sel ? BLACK : YELLOW, fillCol);
+    tft.setTextColor(sel ? BG_NAVY : YELLOW, fillCol);
     tft.setCursor(8, y + 6);
-    tft.print("< BACK TO WIFI SET");
+    tft.print("< BACK");
   } else {
-    tft.setTextColor(sel ? BLACK : WHITE, fillCol);
+    tft.setTextColor(sel ? BG_NAVY : WHITE, fillCol);
     tft.setCursor(8, y + 6);
     String label = sanitizeWifiLabel(scannedSsids[itemIdx]);
     if (label.length() > 18) label = label.substring(0, 16) + "..";
@@ -1531,7 +2033,7 @@ void drawScanListItem(int itemIdx, int visibleRow, bool sel) {
 
 void renderWifiScanPage() {
   int totalItems = (int)scannedSsids.size() + 1;
-  tft.fillRect(3, 21, 122, 134, BLACK);
+  tft.fillRect(3, 21, 122, 134, BG_NAVY);
 
   int endIdx = min(totalItems, wifiScrollOffset + WIFI_VISIBLE_ROWS);
   for (int i = wifiScrollOffset; i < endIdx; i++) {
@@ -1545,9 +2047,9 @@ void startWifiScanAndConnect() {
   WiFi.disconnect();
   currentWifiSubMode = WIFI_STA_MODE;
 
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
-  centered("DANG QUET WIFI...", 70, CYAN, 1);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
+  centered("SCANNING...", 70, CYAN, 1);
 
   int n = WiFi.scanNetworks();
   scannedSsids.clear();
@@ -1560,6 +2062,7 @@ void startWifiScanAndConnect() {
       }
       if (!exists) scannedSsids.push_back(s);
     }
+    yield();
   }
   WiFi.scanDelete();
 
@@ -1567,10 +2070,10 @@ void startWifiScanAndConnect() {
   wifiScrollOffset = 0;
 
   state = SET_WIFI_SCAN;
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
-  centered("CHON MANG WIFI", 6, CYAN, 1);
-  tft.drawFastHLine(SAFE_X, 18, SAFE_W, GRAY);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
+  centered("SELECT WIFI", 6, CYAN, 1);
+  tft.drawFastHLine(SAFE_X, 18, SAFE_W, BORDER_NAVY);
 
   renderWifiScanPage();
 }
@@ -1611,11 +2114,13 @@ void runWifiScanSelect() {
     saveWifiCredentials(chosenSsid, enteredPass);
     enableWifiStaMode();
 
-    tft.fillScreen(BLACK);
-    centered("DANG KET NOI...", 65, YELLOW, 1);
+    tft.fillScreen(BG_NAVY);
+    centered("CONNECTING...", 65, YELLOW, 1);
     uint32_t t0 = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - t0 < 5000) {
-      delay(200);
+      updateGlobalLaser(hwControl.poll().laserActive);
+      yield();
+      delay(40);
     }
     drawWifiMenu();
   }
@@ -1660,7 +2165,7 @@ void runWifiMenu() {
 }
 
 // =========================================================================
-// MỤC SETTING -> SOUND
+// [17. MỤC SETTING -> SOUND]
 // =========================================================================
 void drawSoundRow(int i, bool selected) {
   int y = 30 + i * 28;
@@ -1668,32 +2173,32 @@ void drawSoundRow(int i, bool selected) {
 
   if (selected) {
     tft.fillRoundRect(4, y, 120, 23, 4, c);
-    tft.setTextColor(BLACK, c);
+    tft.setTextColor(BG_NAVY, c);
   } else {
-    tft.fillRoundRect(4, y, 120, 23, 4, BLACK);
+    tft.fillRoundRect(4, y, 120, 23, 4, PANEL_NAVY);
     tft.drawRoundRect(4, y, 120, 23, 4, c);
-    tft.setTextColor(c, BLACK);
+    tft.setTextColor(c, PANEL_NAVY);
   }
 
   tft.setTextSize(1);
   tft.setCursor(9, y + 8);
   if (i == 0) {
-    tft.print("NHAC NEN: ");
-    tft.print(bgmEnabled ? "BAT" : "TAT");
+    tft.print("BGM: ");
+    tft.print(bgmEnabled ? "ON" : "OFF");
   } else if (i == 1) {
-    tft.print("AM LUONG: ");
+    tft.print("VOL: ");
     tft.print(soundVolume * 10);
     tft.print("%");
   } else {
-    tft.print("BACK TO SETTING");
+    tft.print("BACK");
   }
 }
 
 void drawSoundVolumeBar() {
-  tft.fillRect(6, 118, 116, 16, BLACK);
-  tft.drawRect(6, 118, 116, 16, GRAY);
+  tft.fillRect(6, 118, 116, 16, BG_NAVY);
+  tft.drawRect(6, 118, 116, 16, BORDER_NAVY);
   for (int lv = 1; lv <= 10; lv++) {
-    uint16_t barCol = (lv <= soundVolume) ? GREEN : 0x2104;
+    uint16_t barCol = (lv <= soundVolume) ? GREEN : PANEL_NAVY;
     tft.fillRect(9 + (lv - 1) * 11, 121, 9, 10, barCol);
   }
 }
@@ -1701,13 +2206,12 @@ void drawSoundVolumeBar() {
 void drawSoundMenu() {
   state = SET_SOUND;
   tft.setRotation(0);
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
-  centered("SOUND SETTING", 7, GREEN, 1);
-  tft.drawFastHLine(SAFE_X, 20, SAFE_W, GRAY);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
+  centered("SOUND", 7, GREEN, 1);
+  tft.drawFastHLine(SAFE_X, 20, SAFE_W, BORDER_NAVY);
   for (int i = 0; i < 3; i++) drawSoundRow(i, i == soundMenuIndex);
   drawSoundVolumeBar();
-  centered("TRAI/PHAI: CHINH MUC", 142, GRAY, 1);
 }
 
 void runSoundMenu() {
@@ -1752,14 +2256,17 @@ void runSoundMenu() {
 }
 
 // =========================================================================
-// 4 TỰA GAME (SNAKE 2P, TETRIS, PAC-MAN, BREAKOUT)
+// [18. TIỆN ÍCH CHUNG CHO 4 TỰA GAME]
 // =========================================================================
 float tocDoGame(int lv) {
   return 0.5f + (constrain(lv, 1, MAX_LEVEL) - 1) * 0.25f;
 }
 
 uint16_t levelColor(int lv) {
-  const uint16_t palette[10] = {GREEN, CYAN, YELLOW, ORANGE, MAGENTA, BLUE, RED, PINK, WHITE, 0x07E0};
+  const uint16_t palette[10] = {
+    GREEN, CYAN, YELLOW, ORANGE, MAGENTA,
+    BLUE, CORAL, WHITE, 0x07F5, 0xFE60
+  };
   return palette[(constrain(lv, 1, MAX_LEVEL) - 1) % 10];
 }
 
@@ -1782,44 +2289,44 @@ const char* keyFor(State s) {
 }
 
 void drawLevelDecor(int lv) {
-  uint16_t c = levelColor(lv);
-  tft.drawRect(2, 2, 124, 156, c);
+  gameDraw().drawRect(2, 2, 124, 156, levelColor(lv));
 }
 
 void header(const char* s, uint16_t c) {
-  tft.fillRect(SAFE_X, SAFE_Y, SAFE_W, 17, BLACK);
-  tft.drawFastHLine(SAFE_X, 20, SAFE_W, levelColor(level[gameSlot(state)]));
-  tft.setTextSize(1);
-  tft.setTextColor(c, BLACK);
-  tft.setCursor(6, 8);
-  tft.print(s);
-  tft.setTextColor(YELLOW, BLACK);
-  tft.setCursor(83, 8);
-  tft.print("S:");
-  tft.print(score);
+  gameDraw().fillRect(SAFE_X, SAFE_Y, SAFE_W, 17, BG_NAVY);
+  gameDraw().drawFastHLine(SAFE_X, 20, SAFE_W, levelColor(level[gameSlot(state)]));
+  gameDraw().setTextSize(1);
+  gameDraw().setTextColor(c, BG_NAVY);
+  gameDraw().setCursor(6, 8);
+  gameDraw().print(s);
+  gameDraw().setTextColor(YELLOW, BG_NAVY);
+  gameDraw().setCursor(83, 8);
+  gameDraw().print("S:");
+  gameDraw().print(score);
 }
 
 void scoreDraw() {
-  tft.fillRect(80, 5, 43, 12, BLACK);
-  tft.setTextSize(1);
-  tft.setTextColor(YELLOW, BLACK);
-  tft.setCursor(83, 8);
-  tft.print("S:");
-  tft.print(score);
+  gameDraw().fillRect(80, 5, 43, 12, BG_NAVY);
+  gameDraw().setTextSize(1);
+  gameDraw().setTextColor(YELLOW, BG_NAVY);
+  gameDraw().setCursor(83, 8);
+  gameDraw().print("S:");
+  gameDraw().print(score);
 }
 
 void drawResultChoice() {
   const char* opts[] = {
-    gameWon ? "NEXT LEVEL >" : "PLAY AGAIN >", "BACK TO MENU"
+    gameWon ? "NEXT LEVEL" : "PLAY AGAIN", "MENU"
   };
+  uint16_t activeCol = gameColors[gameSlot(lastGame)];
   for (int i = 0; i < 2; i++) {
-    int y = 112 + i * 22;
-    uint16_t edge = (i == resultChoice) ? GREEN : GRAY;
-    uint16_t fill = (i == resultChoice) ? GREEN : BLACK;
-    tft.fillRoundRect(3, y, 122, 19, 4, fill);
-    tft.drawRoundRect(3, y, 122, 19, 4, edge);
+    int y = 104 + i * 24;
+    uint16_t edge = (i == resultChoice) ? activeCol : BORDER_NAVY;
+    uint16_t fill = (i == resultChoice) ? activeCol : PANEL_NAVY;
+    tft.fillRoundRect(4, y, 120, 20, 4, fill);
+    tft.drawRoundRect(4, y, 120, 20, 4, edge);
     tft.setTextSize(1);
-    tft.setTextColor((i == resultChoice) ? BLACK : WHITE, fill);
+    tft.setTextColor((i == resultChoice) ? BG_NAVY : WHITE, fill);
     int16_t x1, y1;
     uint16_t tw, th;
     tft.getTextBounds(opts[i], 0, y, &x1, &y1, &tw, &th);
@@ -1840,35 +2347,43 @@ void saveResult() {
   }
   state = RESULT;
   resultChoice = 0;
-  tft.fillScreen(BLACK);
-  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, GRAY);
-  centered(gameWon ? "LEVEL CLEARED!" : "GAME OVER", 12, WHITE, 1);
-  centered(gameNames[slot], 25, gameColors[slot], 2);
+  tft.fillScreen(BG_NAVY);
+  tft.drawRect(SAFE_X, SAFE_Y, SAFE_W, SAFE_H, BORDER_NAVY);
+  centered(gameWon ? "VICTORY" : "GAME OVER", 14, gameWon ? GREEN : CORAL, 1);
+  centered(gameNames[slot], 30, gameColors[slot], 2);
+
   char buf[24];
-  snprintf(buf, sizeof(buf), "LEVEL: %d / %d", level[slot], MAX_LEVEL);
-  centered(buf, 46, CYAN, 1);
-  centered(gameWon ? "WELL PLAYED!" : "TRY AGAIN!", 64, gameWon ? GREEN : GRAY, 1);
-  centered("UP/DOWN + PRESS", 91, GRAY, 1);
+  snprintf(buf, sizeof(buf), "LV %d/%d", level[slot], MAX_LEVEL);
+  centered(buf, 54, CYAN, 1);
+
+  snprintf(buf, sizeof(buf), "SCORE %d", score);
+  centered(buf, 70, YELLOW, 1);
+
+  snprintf(buf, sizeof(buf), "BEST %d", best[slot]);
+  centered(buf, 84, WHITE, 1);
+
   drawResultChoice();
 }
 
 void endGame() {
   lastGame = state;
+  saveResult();
   if (gameWon) playWinSfx();
   else playGameOverSfx();
-  saveResult();
 }
 
 void gameOver() { gameWon = false; endGame(); }
 void winGame() { gameWon = true; endGame(); }
 
-// ---------- 1. SNAKE (2 NGƯỜI CHƠI) ----------
+// =========================================================================
+// [19. GAME 1: SNAKE (2 NGƯỜI CHƠI)]
+// =========================================================================
 constexpr int SC = 8, SX = 4, SY = 28;
 uint32_t snakeTick = 0;
 int snakeDelay = 155;
 
 void snakeCell(int x, int y, uint16_t c) {
-  tft.fillRect(SX + x * SC, SY + y * SC, SC - 1, SC - 1, c);
+  gameDraw().fillRect(SX + x * SC, SY + y * SC, SC - 1, SC - 1, c);
 }
 
 bool snakeAnyHas(int x, int y) {
@@ -1886,7 +2401,7 @@ void foodSpawn() {
     int x = random(SN), y = random(SN);
     if (!snakeAnyHas(x, y)) {
       fx = x; fy = y;
-      snakeCell(fx, fy, RED);
+      snakeCell(fx, fy, CORAL);
       return;
     }
   }
@@ -1898,7 +2413,7 @@ void startSnake() {
   score = 0;
   snakeDelay = (int)(165.0f / tocDoGame(level[0]));
 
-  const uint16_t pCols[2] = {GREEN, CYAN};
+  const uint16_t pCols[2] = {COLOR_SNAKE, COLOR_TETRIS};
   for (int p = 0; p < 2; p++) {
     snakes[p].color = pCols[p];
     bool isOnline = (p == 0) || (webLastSeen[1] > 0 && millis() - webLastSeen[1] < 15000);
@@ -1915,10 +2430,10 @@ void startSnake() {
     }
   }
 
-  tft.fillScreen(BLACK);
-  header("SNAKE 2P", GREEN);
+  gameDraw().fillScreen(BG_NAVY);
+  header("SNAKE", COLOR_SNAKE);
   drawLevelDecor(level[0]);
-  tft.drawRect(SX - 1, SY - 1, SN * SC + 1, SN * SC + 1, levelColor(level[0]));
+  gameDraw().drawRect(SX - 1, SY - 1, SN * SC + 1, SN * SC + 1, levelColor(level[0]));
 
   for (int p = 0; p < 2; p++) {
     if (!snakes[p].active) continue;
@@ -1945,7 +2460,7 @@ void runSnake() {
   }
 
   uint32_t now = millis();
-  if (now - snakeTick < snakeDelay) return;
+  if (now - snakeTick < (uint32_t)snakeDelay) return;
   snakeTick = now;
 
   int aliveCount = 0;
@@ -1958,25 +2473,36 @@ void runSnake() {
     int ny = snakes[p].y[0] + snakes[p].dy;
 
     bool hitWall = (nx < 0 || nx >= SN || ny < 0 || ny >= SN);
-    bool hitSnake = snakeAnyHas(nx, ny);
+    bool willEat = (!hitWall && nx == fx && ny == fy);
+
+    bool hitSnake = false;
+    for (int q = 0; q < 2 && !hitSnake; q++) {
+      if (!snakes[q].active || !snakes[q].alive) continue;
+      int checkLen = snakes[q].len - ((q == p && !willEat) ? 1 : 0);
+      for (int i = 0; i < checkLen; i++) {
+        if (snakes[q].x[i] == nx && snakes[q].y[i] == ny) {
+          hitSnake = true;
+          break;
+        }
+      }
+    }
 
     if (hitWall || hitSnake) {
       snakes[p].alive = false;
-      for (int i = 0; i < snakes[p].len; i++) snakeCell(snakes[p].x[i], snakes[p].y[i], BLACK);
+      for (int i = 0; i < snakes[p].len; i++) snakeCell(snakes[p].x[i], snakes[p].y[i], BG_NAVY);
       playGameOverSfx();
       continue;
     }
 
     aliveCount++;
-    bool eat = (nx == fx && ny == fy);
-    if (eat) {
+    if (willEat) {
       if (snakes[p].len < SMAX) snakes[p].len++;
       score += 10;
       scoreDraw();
       playEatSfx();
       anyAte = true;
     } else {
-      snakeCell(snakes[p].x[snakes[p].len - 1], snakes[p].y[snakes[p].len - 1], BLACK);
+      snakeCell(snakes[p].x[snakes[p].len - 1], snakes[p].y[snakes[p].len - 1], BG_NAVY);
     }
 
     for (int i = snakes[p].len - 1; i > 0; i--) {
@@ -1986,7 +2512,9 @@ void runSnake() {
     snakes[p].x[0] = nx;
     snakes[p].y[0] = ny;
 
-    snakeCell(snakes[p].x[1], snakes[p].y[1], snakes[p].color);
+    if (snakes[p].len > 1) {
+      snakeCell(snakes[p].x[1], snakes[p].y[1], snakes[p].color);
+    }
     snakeCell(nx, ny, WHITE);
   }
 
@@ -1994,10 +2522,12 @@ void runSnake() {
   if (aliveCount == 0) { gameOver(); return; }
 }
 
-// ---------- 2. TETRIS ----------
+// =========================================================================
+// [20. GAME 2: TETRIS]
+// =========================================================================
 constexpr int TC = 10, TR = 16, TETRIS_CELL = 8, TETRIS_X0 = 24, TETRIS_Y0 = 25;
 uint8_t board[TR][TC];
-const uint16_t pieceColor[] = {CYAN, YELLOW, MAGENTA, GREEN, RED, BLUE, ORANGE};
+const uint16_t pieceColor[] = {CYAN, YELLOW, MAGENTA, GREEN, CORAL, BLUE, ORANGE};
 const uint16_t shapes[7][4] = {
   {0x0F00, 0x2222, 0x00F0, 0x4444},
   {0x0660, 0x0660, 0x0660, 0x0660},
@@ -2015,6 +2545,7 @@ bool blockAt(int p, int r, int x, int y) {
   int bit = 15 - (y * 4 + x);
   return (b >> bit) & 1;
 }
+
 bool collide(int x, int y, int r) {
   for (int by = 0; by < 4; by++)
     for (int bx = 0; bx < 4; bx++)
@@ -2025,24 +2556,29 @@ bool collide(int x, int y, int r) {
       }
   return false;
 }
+
 void drawTCell(int x, int y, uint16_t c) {
   int sx0 = TETRIS_X0 + x * TETRIS_CELL, sy0 = TETRIS_Y0 + y * TETRIS_CELL;
-  tft.fillRect(sx0, sy0, TETRIS_CELL - 1, TETRIS_CELL - 1, c);
+  gameDraw().fillRect(sx0, sy0, TETRIS_CELL - 1, TETRIS_CELL - 1, c);
 }
+
 void drawTetrisBoard() {
   for (int y = 0; y < TR; y++)
     for (int x = 0; x < TC; x++)
-      drawTCell(x, y, board[y][x] ? pieceColor[board[y][x] - 1] : BLACK);
+      drawTCell(x, y, board[y][x] ? pieceColor[board[y][x] - 1] : BG_NAVY);
 }
+
 void drawPieceAt(int x, int y, uint16_t c, int p, int r) {
   for (int by = 0; by < 4; by++)
     for (int bx = 0; bx < 4; bx++)
       if (blockAt(p, r, bx, by) && y + by >= 0) drawTCell(x + bx, y + by, c);
 }
+
 void spawnPiece() {
   piece = random(7); rot = 0; px = 3; py = 0;
   if (collide(px, py, 0)) { gameOver(); return; }
 }
+
 void lockPiece() {
   for (int by = 0; by < 4; by++)
     for (int bx = 0; bx < 4; bx++)
@@ -2068,21 +2604,24 @@ void lockPiece() {
   }
   drawTetrisBoard();
   spawnPiece();
+  if (state == TETRIS) drawPieceAt(px, py, pieceColor[piece], piece, rot);
 }
+
 void startTetris() {
   state = TETRIS;
   bgmNoteIdx = 0;
   score = 0;
   memset(board, 0, sizeof(board));
-  tft.fillScreen(BLACK);
-  header("TETRIS", CYAN);
+  gameDraw().fillScreen(BG_NAVY);
+  header("TETRIS", COLOR_TETRIS);
   drawLevelDecor(level[1]);
-  tft.drawRect(TETRIS_X0 - 1, TETRIS_Y0 - 1, TC * TETRIS_CELL + 1, TR * TETRIS_CELL + 1, levelColor(level[1]));
+  gameDraw().drawRect(TETRIS_X0 - 1, TETRIS_Y0 - 1, TC * TETRIS_CELL + 1, TR * TETRIS_CELL + 1, levelColor(level[1]));
   drawTetrisBoard();
   spawnPiece();
   drawPieceAt(px, py, pieceColor[piece], piece, rot);
   tetrisTick = millis();
 }
+
 void runTetris() {
   if (longPress) { saveLevels(); drawMenu(); return; }
   int ox = px, oy = py, orot = rot;
@@ -2104,12 +2643,14 @@ void runTetris() {
     else { lockPiece(); return; }
   }
   if (ox != px || oy != py || orot != rot) {
-    drawPieceAt(ox, oy, BLACK, piece, orot);
+    drawPieceAt(ox, oy, BG_NAVY, piece, orot);
     drawPieceAt(px, py, pieceColor[piece], piece, rot);
   }
 }
 
-// ---------- 3. PAC-MAN ----------
+// =========================================================================
+// [21. GAME 3: PAC-MAN]
+// =========================================================================
 constexpr int PC = 15, PR = 14, PAC_CELL = 8, PAC_X0 = 4, PAC_Y0 = 29;
 const char mazeSeed[PR][PC + 1] = {
   "###############",
@@ -2130,31 +2671,36 @@ const char mazeSeed[PR][PC + 1] = {
 char maze[PR][PC + 1];
 int pacX = 1, pacY = 1, ghostX = 13, ghostY = 12;
 uint32_t pacTick = 0, ghostTick = 0;
+int pendingPacX = 0, pendingPacY = 0;
 
 void drawMazeCell(int x, int y) {
   int xx = PAC_X0 + x * PAC_CELL, yy = PAC_Y0 + y * PAC_CELL;
   if (maze[y][x] == '#') {
-    tft.fillRect(xx, yy, PAC_CELL, PAC_CELL, NAVY);
-    tft.drawRect(xx, yy, PAC_CELL, PAC_CELL, BLUE);
+    gameDraw().fillRect(xx, yy, PAC_CELL, PAC_CELL, PANEL_NAVY);
+    gameDraw().drawRect(xx, yy, PAC_CELL, PAC_CELL, BLUE);
   } else {
-    tft.fillRect(xx, yy, PAC_CELL, PAC_CELL, BLACK);
-    if (maze[y][x] == '.') tft.fillCircle(xx + 4, yy + 4, 1, YELLOW);
+    gameDraw().fillRect(xx, yy, PAC_CELL, PAC_CELL, BG_NAVY);
+    if (maze[y][x] == '.') gameDraw().fillCircle(xx + 4, yy + 4, 1, YELLOW);
   }
 }
+
 void drawPac() {
   int xx = PAC_X0 + pacX * PAC_CELL, yy = PAC_Y0 + pacY * PAC_CELL;
-  tft.fillCircle(xx + 4, yy + 4, 3, YELLOW);
-  tft.fillCircle(xx + 5, yy + 2, 1, BLACK);
+  gameDraw().fillCircle(xx + 4, yy + 4, 3, COLOR_PACMAN);
+  gameDraw().fillCircle(xx + 5, yy + 2, 1, BG_NAVY);
 }
+
 void drawGhost() {
   int xx = PAC_X0 + ghostX * PAC_CELL, yy = PAC_Y0 + ghostY * PAC_CELL;
-  tft.fillCircle(xx + 4, yy + 4, 3, RED);
-  tft.fillCircle(xx + 3, yy + 3, 1, WHITE);
-  tft.fillCircle(xx + 6, yy + 3, 1, WHITE);
+  gameDraw().fillCircle(xx + 4, yy + 4, 3, CORAL);
+  gameDraw().fillCircle(xx + 3, yy + 3, 1, WHITE);
+  gameDraw().fillCircle(xx + 6, yy + 3, 1, WHITE);
 }
+
 bool oTrong(int x, int y) {
   return x >= 0 && x < PC && y >= 0 && y < PR && maze[y][x] != '#';
 }
+
 void diChuyenGhost() {
   const int SO_O = PC * PR;
   int hangDoi[SO_O], cha[SO_O];
@@ -2191,32 +2737,37 @@ void diChuyenGhost() {
   ghostY = buoc / PC;
   drawGhost();
 }
+
 void startPacman() {
   state = PACMAN;
   bgmNoteIdx = 0;
   score = 0;
   memcpy(maze, mazeSeed, sizeof(mazeSeed));
   pacX = 1; pacY = 1; ghostX = 13; ghostY = 12;
-  tft.fillScreen(BLACK);
-  header("PAC-MAN", YELLOW);
+  gameDraw().fillScreen(BG_NAVY);
+  header("PAC-MAN", COLOR_PACMAN);
   drawLevelDecor(level[2]);
   for (int y = 0; y < PR; y++)
     for (int x = 0; x < PC; x++) drawMazeCell(x, y);
   drawPac();
   drawGhost();
+  pendingPacX = pendingPacY = 0;
   pacTick = millis();
   ghostTick = millis();
 }
+
 void runPacman() {
   if (longPress) { saveLevels(); drawMenu(); return; }
   uint32_t now = millis();
   float tocDo = tocDoGame(level[2]);
   uint32_t khoangCachBuoc = max((uint32_t)18, (uint32_t)(125.0f / tocDo));
 
-  if ((joyX != 0 || joyY != 0) && now - pacTick >= khoangCachBuoc) {
+  if (joyX || joyY) { pendingPacX = joyX; pendingPacY = joyY; }
+  if ((pendingPacX || pendingPacY) && now - pacTick >= khoangCachBuoc) {
     pacTick = now;
-    int dx = (joyX != 0) ? joyX : 0;
-    int dy = (joyX != 0) ? 0 : joyY;
+    int dx = pendingPacX;
+    int dy = pendingPacX ? 0 : pendingPacY;
+    pendingPacX = pendingPacY = 0;
     int nx = pacX + dx, ny = pacY + dy;
     if (oTrong(nx, ny)) {
       drawMazeCell(pacX, pacY);
@@ -2243,22 +2794,27 @@ void runPacman() {
   if (!conCham) winGame();
 }
 
-// ---------- 4. BREAKOUT ----------
+// =========================================================================
+// [22. GAME 4: BREAKOUT & KHỞI TẠO / VÒNG LẶP CHÍNH]
+// =========================================================================
 constexpr int BRICK_ROWS = 5, BC = 8, BW = 14, BH = 6, BX0 = 3, BY0 = 25, PADY = 145, PADW = 30;
 bool bricks[BRICK_ROWS][BC];
 int paddle = 49, oldPaddle = 49;
 float ballx = 64, bally = 120, bvx = 1.5f, bvy = -2.0f;
 int oldBallX = 64, oldBallY = 120;
 uint32_t breakTick = 0;
+int pendingPaddle = 0;
 
 uint16_t brickCol(int r) {
-  const uint16_t c[] = {RED, ORANGE, YELLOW, GREEN, CYAN};
+  const uint16_t c[] = {MAGENTA, ORANGE, YELLOW, GREEN, CYAN};
   return c[r];
 }
+
 void drawBrick(int r, int c) {
   int x = BX0 + c * 15, y = BY0 + r * 7;
-  tft.fillRect(x, y, BW, BH, bricks[r][c] ? brickCol(r) : BLACK);
+  gameDraw().fillRect(x, y, BW, BH, bricks[r][c] ? brickCol(r) : BG_NAVY);
 }
+
 void startBreakout() {
   state = BREAKOUT;
   bgmNoteIdx = 0;
@@ -2271,28 +2827,31 @@ void startBreakout() {
     for (int c = 0; c < BC; c++)
       bricks[r][c] = ((r + c + level[3]) % (1 + (level[3] % 3)) != 0) || (r == 0);
   oldBallX = 64; oldBallY = 120;
-  tft.fillScreen(BLACK);
-  header("BREAKOUT", ORANGE);
+  gameDraw().fillScreen(BG_NAVY);
+  header("BREAKOUT", COLOR_BREAKOUT);
   drawLevelDecor(level[3]);
   for (int r = 0; r < BRICK_ROWS; r++)
     for (int c = 0; c < BC; c++) drawBrick(r, c);
-  tft.fillRoundRect(paddle, PADY, PADW, 5, 2, CYAN);
-  tft.fillCircle((int)ballx, (int)bally, 2, YELLOW);
+  gameDraw().fillRoundRect(paddle, PADY, PADW, 5, 2, CYAN);
+  gameDraw().fillCircle((int)ballx, (int)bally, 2, YELLOW);
+  pendingPaddle = 0;
   breakTick = millis();
 }
+
 void runBreakout() {
   if (longPress) { saveLevels(); drawMenu(); return; }
   uint32_t now = millis();
+  if (joyX) pendingPaddle = joyX;
   if (now - breakTick < 16) return;
-  breakTick = now;
+  breakTick += 16;
+  if (now - breakTick >= 64) breakTick = now;
 
-  tft.fillCircle(oldBallX, oldBallY, 3, BLACK);
-  tft.fillRect(oldPaddle, PADY - 1, PADW, 7, BLACK);
-  oldPaddle = paddle;
-  oldBallX = (int)ballx;
-  oldBallY = (int)bally;
+  gameDraw().fillCircle(oldBallX, oldBallY, 3, BG_NAVY);
+  gameDraw().fillRect(oldPaddle, PADY - 1, PADW, 7, BG_NAVY);
 
-  paddle = constrain(paddle + joyX * 4, 4, 124 - PADW);
+
+  paddle = constrain(paddle + pendingPaddle * 4, 4, 124 - PADW);
+  pendingPaddle = 0;
   ballx += bvx;
   bally += bvy;
 
@@ -2333,11 +2892,13 @@ void runBreakout() {
   if (!remain) { winGame(); return; }
   if (bally > H) { gameOver(); return; }
 
-  tft.fillRoundRect(paddle, PADY, PADW, 5, 2, CYAN);
-  tft.fillCircle((int)ballx, (int)bally, 2, YELLOW);
+  gameDraw().fillRoundRect(paddle, PADY, PADW, 5, 2, CYAN);
+  gameDraw().fillCircle((int)ballx, (int)bally, 2, YELLOW);
+  oldPaddle = paddle; oldBallX = (int)ballx; oldBallY = (int)bally;
 }
 
 void startGame(int idx) {
+  resetFrameClock();
   switch (idx) {
     case 0: startSnake(); break;
     case 1: startTetris(); break;
@@ -2346,11 +2907,10 @@ void startGame(int idx) {
   }
 }
 
-// =========================================================================
-// SETUP & LOOP CHÍNH
-// =========================================================================
 void setup() {
   Serial.begin(115200);
+  Serial.println("ESP32 CONSOLE V8 ADC");
+  initLaser();
   hwControl.begin();
   initSound();
 
@@ -2359,6 +2919,8 @@ void setup() {
   tft.setRotation(0);
   tft.setSPISpeed(SPI_CLOCK);
   u8g2.begin(tft);
+  gameCanvas = new GFXcanvas16(W, H);
+  if (!gameCanvas->getBuffer()) { delete gameCanvas; gameCanvas = nullptr; Serial.println("Canvas allocation failed; direct drawing fallback"); }
 
   randomSeed((uint32_t)hwControl.readRawX() ^ micros());
   loadSettings();
@@ -2369,17 +2931,24 @@ void setup() {
 }
 
 void loop() {
+  updateGlobalLaser(hwControl.pollLaserButton());
+
   if (webServerRunning) {
     server.handleClient();
   }
 
   if (state == POWERPOINT) {
     runPowerPoint();
+    yield();
     return;
   }
 
   updateInput();
   updateBgm();
+  if (pptMenuReleaseGuard) {
+    if (hwControl.ladderKey() == 0) pptMenuReleaseGuard = false;
+    return;
+  }
 
   if (state == MENU) {
     if (joyY && millis() - lastInput > 170) {
@@ -2426,6 +2995,7 @@ void loop() {
   } else if (state == SET_SOUND) {
     runSoundMenu();
   } else {
+    uint32_t updateStart = micros();
     switch (state) {
       case SNAKE: runSnake(); break;
       case TETRIS: runTetris(); break;
@@ -2433,5 +3003,13 @@ void loop() {
       case BREAKOUT: runBreakout(); break;
       default: break;
     }
+    if (isGame()) {
+      uint32_t cost = micros() - updateStart;
+      logicSum += cost; logicSamples++; logicMax = max(logicMax, cost);
+    }
   }
+  if (isGame()) { renderGame(); updateFPS(); }
+
+  yield();
 }
+

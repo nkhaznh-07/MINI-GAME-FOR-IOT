@@ -30,6 +30,10 @@ typedef struct __attribute__((packed)) {
 
 String serialLine = "";
 uint8_t decodeBuf[2048];
+// Diagnostic counters: distinguish PC->C3 serial reception from C3->S3 radio forwarding.
+volatile uint32_t dbgSerialLines = 0, dbgImageRows = 0, dbgBase64OK = 0, dbgBase64Fail = 0;
+volatile uint32_t dbgEspNowEnqueued = 0, dbgEspNowFailed = 0;
+uint32_t dbgLastPrintMs = 0;
 
 // Biến theo dõi trạng thái kết nối để điều khiển LED GPIO 8
 volatile unsigned long lastPcActiveMs = 0;     // Lần cuối nhận dữ liệu/Ping từ Python PC
@@ -97,8 +101,27 @@ void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
 }
 
 void sendPacketSafe(DataPacket &pkt) {
-  esp_now_send(s3PeerMac, (uint8_t*)&pkt, sizeof(DataPacket));
-  delayMicroseconds(1150);
+  // Send only header + actual payload, not the unused 180-byte tail.
+  // Retry transient queue-full errors briefly; no fixed multi-ms delay per packet.
+  const size_t wireLen = 8U + pkt.len;
+  esp_err_t result = ESP_FAIL;
+  for (uint8_t attempt = 0; attempt < 5; ++attempt) {
+    result = esp_now_send(s3PeerMac, (const uint8_t*)&pkt, wireLen);
+    if (result == ESP_OK) break;
+    if (result != ESP_ERR_ESPNOW_NO_MEM && result != ESP_ERR_ESPNOW_INTERNAL) break;
+    delay(1);
+    yield();
+  }
+  if (result != ESP_OK) {
+    ++dbgEspNowFailed;
+    // Short backoff only on enqueue failure; packet is dropped after retries.
+    delay(1);
+  } else {
+    ++dbgEspNowEnqueued;
+    // Tiny pacing prevents the ESP-NOW internal TX queue from overflowing.
+    delay(1);
+    yield();
+  }
 }
 
 void forwardImageRow(uint8_t pktType, const String& line) {
@@ -111,7 +134,9 @@ void forwardImageRow(uint8_t pktType, const String& line) {
   size_t outLen = 0;
   int ret = mbedtls_base64_decode(decodeBuf, sizeof(decodeBuf), &outLen,
                                   (const unsigned char*)b64.c_str(), b64.length());
-  if (ret == 0 && outLen == 316) {
+  if (ret == 0 && outLen == 316 && rowIdx < 126) {
+    ++dbgBase64OK;
+    ++dbgImageRows;
     lastTrafficFlashMs = millis();
     for (uint16_t partOffset = 0; partOffset < 316; partOffset += 158) {
       DataPacket pkt = {};
@@ -123,14 +148,24 @@ void forwardImageRow(uint8_t pktType, const String& line) {
       memcpy(pkt.data, decodeBuf + partOffset, 158);
       sendPacketSafe(pkt);
     }
+  } else {
+    ++dbgBase64Fail;
   }
 }
 
 void processSerialLine(const String& line) {
   if (line.length() == 0) return;
+  ++dbgSerialLines;
 
   // Bất kỳ dòng hợp lệ nào từ PC đều đánh dấu PC đang hoạt động
   lastPcActiveMs = millis();
+
+  // PC auto-detection handshake. This reply is USB/Serial only and
+  // uniquely identifies the C3 bridge to the Python app.
+  if (line == "HELLO?") {
+    Serial.println("BRIDGE:C3:ESP32PPT:1");
+    return;
+  }
 
   if (line == "P") {
     DataPacket pkt = {};
@@ -140,13 +175,17 @@ void processSerialLine(const String& line) {
     return;
   }
 
-  // Dòng ảnh slide hiện tại: I:<row_idx>:<base64_316bytes>
+  // Legacy image packet lines (ignored by Dashboard-only Python): I:<row_idx>:<base64_316bytes>
   if (line.startsWith("I:")) {
     forwardImageRow(1, line);
   }
   // Dòng ảnh slide kế tiếp: N:<row_idx>:<base64_316bytes>
   else if (line.startsWith("N:")) {
     forwardImageRow(4, line);
+  }
+  // Dòng ảnh slide trước: B:<row_idx>:<base64_316bytes>
+  else if (line.startsWith("B:")) {
+    forwardImageRow(5, line);
   }
   // Nội dung chữ: T:<base64_utf8>
   else if (line.startsWith("T:")) {
@@ -193,7 +232,7 @@ void setup() {
 
   Serial.begin(460800);
   Serial.setRxBufferSize(8192);
-  serialLine.reserve(1024);
+  serialLine.reserve(512);
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -223,8 +262,17 @@ void loop() {
       processSerialLine(serialLine);
       serialLine = "";
     } else if (c != '\r') {
-      serialLine += c;
+      // Reject oversized lines instead of allowing unbounded String growth.
+      if (serialLine.length() < 500) serialLine += c;
+      else serialLine = "";
     }
+  }
+  if (millis() - dbgLastPrintMs >= 2500) {
+    dbgLastPrintMs = millis();
+    Serial.printf("DBG:C3 lines=%lu rows=%lu b64ok=%lu b64err=%lu nowOK=%lu nowErr=%lu\n",
+      (unsigned long)dbgSerialLines, (unsigned long)dbgImageRows,
+      (unsigned long)dbgBase64OK, (unsigned long)dbgBase64Fail,
+      (unsigned long)dbgEspNowEnqueued, (unsigned long)dbgEspNowFailed);
   }
   updateStatusLed();
 }
