@@ -40,7 +40,6 @@ Dự án tích hợp bốn trò chơi kinh điển, Web Gamepad, bàn phím ảo
 - Tắt âm thanh trong chế độ thuyết trình.
 - Nút laser độc lập với nút OK.
 
-> Chế độ thuyết trình hiện hành chỉ đồng bộ chỉ số slide và tổng số slide. Không truyền ảnh RGB565 của slide, ghi chú, bản xem trước slide kế tiếp hoặc chuyển hướng màn hình trong chế độ này. Các bộ đệm và hàm truyền ảnh/ghi chú cũ đã được loại bỏ.
 
 ### 🌐 Wi-Fi và Web Gamepad
 
