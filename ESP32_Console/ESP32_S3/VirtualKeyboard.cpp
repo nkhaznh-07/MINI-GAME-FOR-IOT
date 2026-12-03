@@ -1,5 +1,6 @@
 #include "VirtualKeyboard.h"
 
+// Khởi tạo chế độ chữ thường và vị trí con trỏ.
 VirtualKeyboard::VirtualKeyboard() {
     currentMode = MODE_LOWERCASE;
     drawKeyCallback = nullptr;
@@ -7,6 +8,7 @@ VirtualKeyboard::VirtualKeyboard() {
     cursorCol = 0;
 }
 
+// Lưu kích thước màn hình, vùng bàn phím và callback vẽ.
 void VirtualKeyboard::begin(int width, int height, int startY,
                            void (*drawFunc)(int x, int y, int w, int h, const char* label, bool isSpecial, bool isPressed)) {
     screenWidth = width;
@@ -18,16 +20,20 @@ void VirtualKeyboard::begin(int width, int height, int startY,
     cursorCol = 0;
 }
 
+// Đổi chế độ ký tự và vẽ lại phím.
 void VirtualKeyboard::setMode(KeyMode mode) {
     currentMode = mode;
+// Vẽ năm hàng phím và tô sáng vị trí con trỏ.
     draw();
 }
 
+// Đưa con trỏ về hàng/cột đầu tiên.
 void VirtualKeyboard::resetCursor() {
     cursorRow = 0;
     cursorCol = 0;
 }
 
+// Trả số cột hợp lệ của từng hàng.
 static int getColsInRow(int row) {
     if (row == 0 || row == 1) return 10;
     if (row == 2) return 9;
@@ -35,6 +41,7 @@ static int getColsInRow(int row) {
     return 5;               // 123/ABC + ',' + Space + '.' + Enter
 }
 
+// Di chuyển con trỏ vòng quanh hàng/cột, tránh vượt biên.
 void VirtualKeyboard::moveCursor(int dx, int dy) {
     if (dy != 0) {
         cursorRow = (cursorRow + dy + 5) % 5;
@@ -47,6 +54,7 @@ void VirtualKeyboard::moveCursor(int dx, int dy) {
     }
 }
 
+// Vẽ năm hàng phím và tô sáng vị trí con trỏ.
 void VirtualKeyboard::draw() {
     if (!drawKeyCallback) return;
 
@@ -135,6 +143,7 @@ void VirtualKeyboard::draw() {
     drawKeyCallback(margin * 5 + wMode + wComma + wSpace + wDot, y5, wEnter, rowHeight - margin * 2, "OK", true, (cursorRow == 4 && cursorCol == 4));
 }
 
+// Xử lý phím được chọn: ký tự, đổi chế độ, xóa hoặc xác nhận.
 String VirtualKeyboard::pressSelectedKey() {
     if (cursorRow == 0) {
         const char* r1[] = {"1","2","3","4","5","6","7","8","9","0"};
@@ -188,6 +197,7 @@ String VirtualKeyboard::pressSelectedKey() {
     return "";
 }
 
+// Xử lý tọa độ chạm theo API dự phòng; thiết bị hiện tại không có cảm ứng.
 String VirtualKeyboard::handleTouch(int touchX, int touchY) {
     if (touchY < kbY || touchY > screenHeight) return "";
     int rowHeight = kbHeight / 5;
@@ -197,24 +207,52 @@ String VirtualKeyboard::handleTouch(int touchX, int touchY) {
 
     if (row == 0) {
         int idx = (touchX - margin) / (w10 + margin);
-        if (idx >= 0 && idx < 10) { cursorRow = 0; cursorCol = idx; return pressSelectedKey(); }
+        if (idx >= 0 && idx < 10) {
+          cursorRow = 0;
+          cursorCol = idx;
+          return pressSelectedKey();
+        }
     } else if (row == 1) {
         int idx = (touchX - margin) / (w10 + margin);
-        if (idx >= 0 && idx < 10) { cursorRow = 1; cursorCol = idx; return pressSelectedKey(); }
+        if (idx >= 0 && idx < 10) {
+          cursorRow = 1;
+          cursorCol = idx;
+          return pressSelectedKey();
+        }
     } else if (row == 2) {
         int offset9 = (screenWidth - (9 * w10 + 8 * margin)) / 2;
         int idx = (touchX - offset9) / (w10 + margin);
-        if (idx >= 0 && idx < 9) { cursorRow = 2; cursorCol = idx; return pressSelectedKey(); }
+        if (idx >= 0 && idx < 9) {
+          cursorRow = 2;
+          cursorCol = idx;
+          return pressSelectedKey();
+        }
     } else if (row == 3) {
         int wSpecial = (screenWidth - (7 * w10 + 8 * margin)) / 2;
-        if (touchX < wSpecial + margin) { cursorRow = 3; cursorCol = 0; return pressSelectedKey(); }
-        if (touchX > screenWidth - wSpecial - margin) { cursorRow = 3; cursorCol = 8; return "\b"; }
+        if (touchX < wSpecial + margin) {
+          cursorRow = 3;
+          cursorCol = 0;
+          return pressSelectedKey();
+        }
+        if (touchX > screenWidth - wSpecial - margin) {
+          cursorRow = 3;
+          cursorCol = 8;
+          return "\b";
+        }
         int idx = (touchX - (margin + wSpecial + margin)) / (w10 + margin);
-        if (idx >= 0 && idx < 7) { cursorRow = 3; cursorCol = idx + 1; return pressSelectedKey(); }
+        if (idx >= 0 && idx < 7) {
+          cursorRow = 3;
+          cursorCol = idx + 1;
+          return pressSelectedKey();
+        }
     } else if (row == 4) {
         int wMode = (int)(w10 * 1.8f);
         int wEnter = (int)(w10 * 2.0f);
-        if (touchX < wMode + margin) { cursorRow = 4; cursorCol = 0; return pressSelectedKey(); }
+        if (touchX < wMode + margin) {
+          cursorRow = 4;
+          cursorCol = 0;
+          return pressSelectedKey();
+        }
         if (touchX > screenWidth - wEnter - margin) return "\n";
         return " ";
     }
