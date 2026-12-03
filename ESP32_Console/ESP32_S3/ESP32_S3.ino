@@ -10,7 +10,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include <U8g2_for_Adafruit_GFX.h>
-#include <VirtualKeyboard.h>
+#include "VirtualKeyboard.h"
 #include "ConsoleTypes.h"
 
 // =========================================================================
@@ -94,8 +94,9 @@ private:
   }
 
   int classifyWithHysteresis(int value, int previous) {
-    // V8: measured centers 0, 455, 1068, 1702, 2536.
+    // Measured centers 0, 455, 1068, 1702, 2536.
     // Midpoints rounded down; release boundary retained (not measured).
+    // Ngưỡng đã hiệu chuẩn trên KEYES; không đổi nếu chưa đo lại phần cứng.
     const int thresholds[] = {227, 761, 1385, 2119, 3507};
     int key = value >= thresholds[4] ? 0 :
               value <= thresholds[0] ? 1 :
@@ -181,20 +182,6 @@ public:
 #else
     if (digitalRead(BTN_LEFT_PIN) == LOW) return 0;
     if (digitalRead(BTN_RIGHT_PIN) == LOW) return 4095;
-    return 2048;
-#endif
-  }
-
-  int readRawY() {
-#if USE_BUTTON_PAD == 0
-    return analogRead(JOY_Y_PIN);
-#elif USE_ADC_5BTN_LADDER == 1
-    if (stableLadderKey == 2) return 0;
-    if (stableLadderKey == 3) return 4095;
-    return 2048;
-#else
-    if (digitalRead(BTN_UP_PIN) == LOW) return 0;
-    if (digitalRead(BTN_DOWN_PIN) == LOW) return 4095;
     return 2048;
 #endif
   }
@@ -323,8 +310,6 @@ constexpr int SAFE_X = 2, SAFE_Y = 2, SAFE_W = 124, SAFE_H = 156;
 uint8_t c3PeerMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 #define WIFI_CHANNEL 1
 #define MAX_PAYLOAD 180
-#define IMG_W 158
-#define IMG_H 126
 
 Adafruit_ST7735 tft(TFT_CS_PIN, TFT_DC_PIN, TFT_RST_PIN);
 U8G2_FOR_ADAFRUIT_GFX u8g2;
@@ -371,7 +356,7 @@ State state = MENU, lastGame = MENU;
 
 // One canvas, allocated once. Direct drawing remains available on low heap.
 GFXcanvas16* gameCanvas = nullptr;
-bool gameDirty = false;
+bool gameDirty = false; // Có thay đổi pixel cần gửi lên TFT.
 uint32_t nextFrameUs = 0, lastFrameUs = 0, statsStartUs = 0;
 uint32_t frames = 0, frameMax = 0, frameMinFpsInterval = 0, renderMax = 0, logicMax = 0, missedFrames = 0;
 uint64_t frameSum = 0, renderSum = 0, logicSum = 0;
@@ -387,6 +372,7 @@ void resetFrameClock() {
   statsStartUs = nextFrameUs; frames = frameMax = frameMinFpsInterval = renderMax = logicMax = missedFrames = logicSamples = intervalSamples = 0;
   frameSum = renderSum = logicSum = 0;
 }
+// Đẩy framebuffer khi có thay đổi, theo lịch mục tiêu 30 FPS; bỏ slot trễ thay vì dồn khung.
 void renderGame() {
   if (!isGame()) return;
   uint32_t now = micros();
@@ -410,6 +396,7 @@ void renderGame() {
   }
   lastFrameUs = begin; frames++;
 }
+// Tổng hợp thống kê render/update và heap để đo hiệu năng qua Serial.
 void updateFPS() {
 #if GAME_DEBUG
   uint32_t elapsed = micros() - statsStartUs;
@@ -470,7 +457,7 @@ uint32_t webLastSeen[2] = {0, 0};
 // =========================================================================
 typedef struct __attribute__((packed)) {
   uint16_t magic;      // 0x5A77
-  uint8_t type;        // 1: Slide hiện tại, 2: Văn bản UTF-8, 3: Ping, 4: Slide kế tiếp
+  uint8_t type;        // 2: Dashboard ASCII, 3: Ping
   uint16_t param1;
   uint16_t param2;
   uint8_t len;
@@ -483,45 +470,27 @@ typedef struct __attribute__((packed)) {
   uint8_t checksum;
 } CmdPacket;
 
-uint16_t currImgBuffer[IMG_W * IMG_H];
-uint16_t nextImgBuffer[IMG_W * IMG_H];
-uint16_t prevImgBuffer[IMG_W * IMG_H];
-uint16_t portScaledBuf[126 * 78];
-char slideTextBuf[2048];
-char rxTextBuf[2048];
-uint16_t rxExpectedLen = 0;
-uint16_t rxReceivedBytes = 0;
+// Hộp thư nhận dashboard: chỉ cần một gói ASCII INDEX/TOTAL.
+constexpr size_t DASHBOARD_CAPACITY = 64;
+char slideTextBuf[DASHBOARD_CAPACITY];
 volatile bool textUpdated = false;
-volatile bool currImgDirty = false;
-volatile bool nextImgDirty = false;
-volatile bool currFrameReady = false;
-volatile bool nextFrameReady = false;
-volatile bool prevFrameReady = false;
-volatile bool prevImgDirty = false;
-
-enum OrientationMode { ORIENT_LANDSCAPE, ORIENT_PORTRAIT };
 
 // Minimal PPT mode: one timer + current slide / total.
-int pptSlideIndex = 0;
-int pptSlideTotal = 0;
+int pptSlideIndex = 0; // Slide hiện tại do PC gửi, không tự tăng khi bấm RIGHT.
+int pptSlideTotal = 0; // Tổng slide của presentation đang mở.
 bool pptTimerRunning = false;
-uint32_t pptTimerAccumulatedMs = 0;
-uint32_t pptTimerStartMs = 0;
+uint32_t pptTimerAccumulatedMs = 0; // Tổng thời gian các đoạn đã chạy trước lần resume.
+uint32_t pptTimerStartMs = 0; // Mốc millis() của đoạn đang chạy.
 uint32_t pptLastUiTick = 0;
 constexpr uint32_t PPT_OK_HOLD_MS = 5000;
 static int pptPreviousKey = 0;
 static uint32_t pptOkPressedAt = 0;
 static bool pptOkArmed = false;
-static bool pptWaitRelease = true;
-// V8 uses calibrated physical codes directly; ignore obsolete V6 NVS mapping.
-static int pptPendingNext = 0;
-static bool pptMenuReleaseGuard = false;
-OrientationMode orientMode = ORIENT_LANDSCAPE;
-ContentMode contentMode = CONTENT_CURR_SLIDE;
+static bool pptWaitRelease = true; // Chặn lặp lệnh cho đến khi thả nút.
+static int pptPendingNext = 0; // RIGHT hợp lệ đang chờ thả để gửi NEXT.
+static bool pptMenuReleaseGuard = false; // Không dùng lại lần giữ OK để mở menu.
 
 volatile unsigned long lastPacketMs = 0;
-int textScrollLine = 0;
-int totalWrappedLines = 0;
 bool espNowInitialized = false;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -654,6 +623,7 @@ void stopBgm() {
   ledcWrite(BUZZER_PIN, 0);
 }
 
+// Máy trạng thái âm thanh: mỗi vòng lặp kiểm tra thời hạn nốt, không chờ phát hết.
 void updateBgm() {
   if (state == POWERPOINT) {
     if (sfxActive) stopBgm();
@@ -704,6 +674,7 @@ void updateBgm() {
 // =========================================================================
 // [8. TỔNG HỢP INPUT PHẦN CỨNG, LASER & TAY CẦM WEB]
 // =========================================================================
+// Hợp nhất nút vật lý và Web Gamepad; laser có đường điều khiển riêng.
 void updateInput() {
   static int prevJoyX = 0;
   static int prevJoyY = 0;
@@ -1098,6 +1069,7 @@ String openVirtualKeyboardWithJoystick(const String& wifiName) {
 // =========================================================================
 // [11. LƯU TRỮ PREFERENCES & QUẢN LÝ WI-FI]
 // =========================================================================
+// Đọc cấu hình NVS; dữ liệu vẫn tồn tại sau khi tắt nguồn.
 void loadSettings() {
   prefs.begin("minigame", true);
   best[0] = prefs.getInt("snake", 0);
@@ -1169,101 +1141,23 @@ void enableWifiApMode() {
 // =========================================================================
 // [12. GIAO THỨC ESP-NOW TRUYỀN SLIDE POWERPOINT]
 // =========================================================================
-// RX callback: validate packet, bounded copy only, no TFT drawing.
-static uint8_t currRxMap[(IMG_H * 2 + 7) / 8]; // 2 chunks per row
-static uint8_t nextRxMap[(IMG_H * 2 + 7) / 8];
-static uint8_t prevRxMap[(IMG_H * 2 + 7) / 8];
-static uint8_t textRxMap[(sizeof(rxTextBuf) + 7) / 8];
-static uint32_t currRxCount = 0, nextRxCount = 0, prevRxCount = 0, textRxCount = 0;
-static uint32_t currFrameGeneration = 0, nextFrameGeneration = 0, prevFrameGeneration = 0;
-static uint16_t textRxTotal = 0;
-static uint16_t textRxLastTotal = 0;
-static bool displayNextCache = false;
-bool displayPrevCache = false; // RIGHT can show cached next slide immediately
-
-static inline bool rxBitSet(uint8_t* map, uint32_t idx) {
-  uint8_t mask = (uint8_t)(1U << (idx & 7));
-  uint8_t& cell = map[idx >> 3];
-  bool wasSet = (cell & mask) != 0;
-  cell |= mask;
-  return !wasSet;
-}
-
+// Callback chạy trong task Wi-Fi: chỉ kiểm tra và sao chép gói tin nhỏ.
+// Không vẽ TFT ở đây; loop() lấy bản sao dưới khóa mux rồi cập nhật giao diện.
 void onDataRecv(const esp_now_recv_info_t* info, const uint8_t* incomingData, int len) {
   if (!incomingData || len < 8 || state != POWERPOINT) return;
   DataPacket pkt = {};
-  // Accept either fixed-size packets or compact header+payload packets.
   memcpy(&pkt, incomingData, min((size_t)len, sizeof(pkt)));
-  if (pkt.magic != 0x5A77 || pkt.len > MAX_PAYLOAD || len < (int)(8U + pkt.len)) return;
-  // Heartbeat confirms radio link only. It updates the status dot, but never
-  // increments image/text progress.
-  if (pkt.type == 3) {
-    lastPacketMs = millis();
-    return;
-  }
-
-  if (pkt.type == 1 || pkt.type == 4 || pkt.type == 5) {
-    lastPacketMs = millis();
-    const uint16_t row = pkt.param1;
-    const uint16_t offset = pkt.param2;
-    const uint32_t rowBytes = IMG_W * 2U;
-    // Protocol image row is exactly 316 bytes, sent as 158-byte halves.
-    // Require these exact chunk boundaries to avoid ambiguous coverage.
-    if (row >= IMG_H || (offset != 0 && offset != 158) || pkt.len != 158) return;
-    const uint32_t base = (uint32_t)row * rowBytes + offset;
-    const uint16_t chunkId = row * 2U + (offset == 158 ? 1U : 0U);
-    portENTER_CRITICAL(&mux);
-    uint8_t* map = (pkt.type == 1) ? currRxMap : ((pkt.type == 4) ? nextRxMap : prevRxMap);
-    uint32_t* count = (pkt.type == 1) ? &currRxCount : ((pkt.type == 4) ? &nextRxCount : &prevRxCount);
-    const uint32_t total = (uint32_t)IMG_W * IMG_H * 2U;
-    const uint8_t mask = (uint8_t)(1U << (chunkId & 7U));
-    // First chunk of row 0 starts a new frame. Reset only the tiny 32-byte
-    // chunk map, rather than clearing a ~5KB byte-coverage bitmap in a lock.
-    if (chunkId == 0 && offset == 0 && *count > 0) {
-      memset(map, 0, (IMG_H * 2U + 7U) / 8U);
-      *count = 0;
-      if (pkt.type == 1) { currImgDirty = false; currFrameReady = false; ++currFrameGeneration; }
-      else if (pkt.type == 4) { nextImgDirty = false; nextFrameReady = false; ++nextFrameGeneration; }
-      else { prevImgDirty = false; prevFrameReady = false; ++prevFrameGeneration; }
-    }
-    bool fresh = (map[chunkId >> 3] & mask) == 0;
-    map[chunkId >> 3] |= mask;
-    uint8_t* dst = (uint8_t*)((pkt.type == 1) ? currImgBuffer : ((pkt.type == 4) ? nextImgBuffer : prevImgBuffer)) + base;
-    memcpy(dst, pkt.data, pkt.len);
-    if (fresh) *count += pkt.len;
-    if (*count >= total) {
-      if (pkt.type == 1) { currImgDirty = true; currFrameReady = true; }
-      else if (pkt.type == 4) { nextImgDirty = true; nextFrameReady = true; }
-      else { prevImgDirty = true; prevFrameReady = true; }
-    }
-    portEXIT_CRITICAL(&mux);
-  } else if (pkt.type == 2) {
-    lastPacketMs = millis();
-    const uint16_t offset = pkt.param1;
-    const uint16_t totalLen = pkt.param2;
-    if (totalLen >= sizeof(rxTextBuf) || (uint32_t)offset + pkt.len > totalLen || pkt.len == 0) return;
-    portENTER_CRITICAL(&mux);
-    if (offset == 0 && totalLen != textRxTotal) {
-      memset(rxTextBuf, 0, sizeof(rxTextBuf));
-      memset(textRxMap, 0, sizeof(textRxMap));
-      textRxCount = 0;
-      textRxTotal = totalLen;
-    } else if (offset == 0 && textRxCount > 0) {
-      // A new transmission of same-sized text begins at offset zero.
-      memset(rxTextBuf, 0, sizeof(rxTextBuf));
-      memset(textRxMap, 0, sizeof(textRxMap));
-      textRxCount = 0;
-      textRxTotal = totalLen;
-    }
-    memcpy(rxTextBuf + offset, pkt.data, pkt.len);
-    for (uint32_t i = 0; i < pkt.len; i++) if (rxBitSet(textRxMap, offset + i)) textRxCount++;
-    if (textRxCount >= totalLen) {
-      rxTextBuf[totalLen] = '\0';
-      memcpy(slideTextBuf, rxTextBuf, totalLen + 1);
-      textUpdated = true;
-    }
-    portEXIT_CRITICAL(&mux);
-  }
+  if (pkt.magic != 0x5A77 || pkt.len > MAX_PAYLOAD || len < 8 + pkt.len) return;
+  if (pkt.type == 3) { lastPacketMs = millis(); return; }
+  // Python chỉ gửi một dashboard ngắn; không còn ghép mảnh ảnh/văn bản.
+  if (pkt.type != 2 || pkt.param1 != 0 || pkt.param2 != pkt.len ||
+      pkt.len == 0 || pkt.len >= DASHBOARD_CAPACITY) return;
+  portENTER_CRITICAL(&mux);
+  memcpy(slideTextBuf, pkt.data, pkt.len);
+  slideTextBuf[pkt.len] = '\0';
+  textUpdated = true;
+  portEXIT_CRITICAL(&mux);
+  lastPacketMs = millis();
 }
 
 void sendPptCommand(uint8_t cmdCode) {
@@ -1345,128 +1239,14 @@ void drawStatusDot() {
   tft.fillRect(124, 1, 3, 3, c);
 }
 
-// Vietnamese-capable text renderer for U8g2_for_Adafruit_GFX.
-// Unifont's Vietnamese subsets cover the accented glyphs. Lines are wrapped
-// by rendered pixel width, not byte count.
-static const uint8_t* pptFontVi1 = u8g2_font_unifont_t_vietnamese1;
-static const uint8_t* pptFontVi2 = u8g2_font_unifont_t_vietnamese2;
-static const uint8_t* pptFontAscii = u8g2_font_5x8_tf;
-static char pptTextLines[220][96];
-static char pptTextSnapshot[2048];
-static uint16_t pptTextLineCount = 0;
-static uint16_t pptTextVisibleLines = 6;
-static const int PPT_TEXT_LINE_H = 18;
-
-static int pptGlyphWidth(const char* glyph, const uint8_t** chosenFont) {
-  u8g2.setFont(pptFontVi1);
-  int width = u8g2.getUTF8Width(glyph);
-  if (width > 0) {
-    if (chosenFont) *chosenFont = pptFontVi1;
-    return width;
-  }
-  u8g2.setFont(pptFontVi2);
-  width = u8g2.getUTF8Width(glyph);
-  if (width > 0) {
-    if (chosenFont) *chosenFont = pptFontVi2;
-    return width;
-  }
-  u8g2.setFont(pptFontAscii);
-  width = u8g2.getUTF8Width(glyph);
-  if (width <= 0) width = 6;
-  if (chosenFont) *chosenFont = pptFontAscii;
-  return width;
-}
-
-static uint8_t pptUtf8CharLen(uint8_t c) {
-  if (c < 0x80) return 1;
-  if ((c & 0xE0) == 0xC0) return 2;
-  if ((c & 0xF0) == 0xE0) return 3;
-  if ((c & 0xF8) == 0xF0) return 4;
-  return 1;
-}
-
-static void buildPptTextLines(int maxWidth) {
-  memset(pptTextLines, 0, sizeof(pptTextLines));
-  pptTextLineCount = 1;
-  int lineBytes = 0;
-  int lineWidth = 0;
-  const char* p = pptTextSnapshot;
-  while (*p && pptTextLineCount < 219) {
-    if (*p == '\r') { ++p; continue; }
-    if (*p == '\n') {
-      pptTextLineCount++;
-      lineBytes = 0;
-      lineWidth = 0;
-      ++p;
-      continue;
-    }
-
-    uint8_t n = pptUtf8CharLen((uint8_t)*p);
-    if (n > 4) n = 1;
-    char glyph[5] = {0,0,0,0,0};
-    for (uint8_t i = 0; i < n && p[i]; i++) glyph[i] = p[i];
-    const uint8_t* f = nullptr;
-    int gw = pptGlyphWidth(glyph, &f);
-    if (lineBytes > 0 && lineWidth + gw > maxWidth) {
-      pptTextLineCount++;
-      lineBytes = 0;
-      lineWidth = 0;
-    }
-    if (lineBytes + n >= sizeof(pptTextLines[0])) {
-      pptTextLineCount++;
-      lineBytes = 0;
-      lineWidth = 0;
-    }
-    if (pptTextLineCount >= 219) break;
-    memcpy(&pptTextLines[pptTextLineCount - 1][lineBytes], glyph, n);
-    lineBytes += n;
-    pptTextLines[pptTextLineCount - 1][lineBytes] = '\0';
-    lineWidth += gw;
-    p += n;
-  }
-  // Keep empty lines for explicit paragraph breaks; ensure the buffer ends
-  // with a valid visible line even when the source text is empty.
-}
-
-static void drawPptUtf8Line(const char* line, int x, int baseline, uint16_t color) {
-  u8g2.setForegroundColor(color);
-  const char* p = line;
-  while (*p) {
-    uint8_t n = pptUtf8CharLen((uint8_t)*p);
-    char glyph[5] = {0,0,0,0,0};
-    for (uint8_t i = 0; i < n && p[i]; i++) glyph[i] = p[i];
-    const uint8_t* f = nullptr;
-    int gw = pptGlyphWidth(glyph, &f);
-    u8g2.setFont(f);
-    u8g2.drawUTF8(x, baseline, glyph);
-    x += gw;
-    p += n;
-  }
-}
-
 static void getDashboardField(const char* src, const char* key, char* out, size_t outSize) {
-  out[0] = '\0'; if (!outSize) return;
+  if (!outSize) return;
+  out[0] = '\0';
   char needle[32]; snprintf(needle, sizeof(needle), "%s=", key);
   const char* p = strstr(src, needle); if (!p) return;
   p += strlen(needle); const char* e = strchr(p, '\n');
   size_t n = e ? (size_t)(e-p) : strlen(p); if (n >= outSize) n=outSize-1;
   memcpy(out,p,n); out[n]='\0';
-}
-static void drawDashboardText(const char* txt, int x, int baseline, int maxPixels, uint16_t color) {
-  // Truncate by actual glyph pixels (not UTF-8 bytes) so Vietnamese accents
-  // never get cut in half and text cannot run into the screen edge.
-  char safe[160]; size_t out=0; int used=0;
-  const char* p=txt;
-  while (*p && out < sizeof(safe)-5) {
-    uint8_t n=pptUtf8CharLen((uint8_t)*p); if(n>4) n=1;
-    char glyph[5]={0,0,0,0,0};
-    for(uint8_t i=0;i<n && p[i];i++) glyph[i]=p[i];
-    int gw=pptGlyphWidth(glyph,nullptr);
-    if(used+gw>maxPixels) break;
-    memcpy(safe+out,glyph,n); out+=n; used+=gw; p+=n;
-  }
-  safe[out]='\0';
-  drawPptUtf8Line(safe,x,baseline,color);
 }
 static bool pptBatch = false;
 static uint32_t pptShownSeconds = UINT32_MAX;
@@ -1494,6 +1274,7 @@ static uint32_t pptElapsedSeconds() {
   return elapsed / 1000UL;
 }
 
+// Chỉ vẽ lại khi số giây hiển thị thay đổi để giảm nháy.
 static void drawPptClockOnly() {
   uint32_t seconds = pptElapsedSeconds();
   if (!pptBatch && seconds == pptShownSeconds) return;
@@ -1522,6 +1303,7 @@ static void drawPptTimerStatus() {
   pptFlushRows(63, 15);
 }
 
+// Vẽ số slide và thanh tiến độ trình chiếu, không phải tiến độ tải dữ liệu.
 static void drawPptSlideArea() {
   if (!pptBatch && pptShownIndex == pptSlideIndex && pptShownTotal == pptSlideTotal) return;
   pptShownIndex = pptSlideIndex; pptShownTotal = pptSlideTotal;
@@ -1562,6 +1344,7 @@ static void drawPptTimerScreen() {
 
 void renderPptFullScreen() { drawPptTimerScreen(); }
 
+// Cộng thời gian đã chạy khi pause; khi resume chỉ đặt lại mốc bắt đầu.
 static void pptToggleTimer() {
   const uint32_t now = millis();
   if (pptTimerRunning) {
@@ -1573,9 +1356,10 @@ static void pptToggleTimer() {
   }
   drawPptClockOnly();
   drawPptTimerStatus();
-  Serial.printf("[PPT V8] DOWN -> %s\n", pptTimerRunning ? "RUNNING" : "PAUSED");
+  Serial.printf("[PPT] DOWN -> %s\n", pptTimerRunning ? "RUNNING" : "PAUSED");
 }
 
+// Xóa thời gian tích lũy và dừng đồng hồ, không đổi slide.
 static void pptResetTimer() {
   pptTimerRunning = false;
   pptTimerAccumulatedMs = 0;
@@ -1586,98 +1370,22 @@ static void pptResetTimer() {
 
 
 
-void pptToggleOrientation1s() { /* Presenter is portrait-locked */ }
-
-// Image snapshot: lock only one row at a time so ESP-NOW callbacks are not
-// blocked for a 39.7 KB copy. If a new frame begins during the copy, generation
-// changes and the snapshot is discarded instead of drawing mixed/striped data.
-static uint16_t pptDrawImage[IMG_W * IMG_H];
-static bool copyImageSnapshot(uint8_t slot, uint32_t &received) {
-  uint32_t generation = 0;
-  bool ready = false;
-  portENTER_CRITICAL(&mux);
-  ready = (slot == 1) ? nextFrameReady : ((slot == 2) ? prevFrameReady : currFrameReady);
-  received = (slot == 1) ? nextRxCount : ((slot == 2) ? prevRxCount : currRxCount);
-  generation = (slot == 1) ? nextFrameGeneration : ((slot == 2) ? prevFrameGeneration : currFrameGeneration);
-  portEXIT_CRITICAL(&mux);
-  if (!ready) return false;
-  uint16_t *src = (slot == 1) ? nextImgBuffer : ((slot == 2) ? prevImgBuffer : currImgBuffer);
-  for (uint16_t y = 0; y < IMG_H; ++y) {
-    portENTER_CRITICAL(&mux);
-    memcpy(pptDrawImage + (uint32_t)y * IMG_W, src + (uint32_t)y * IMG_W, IMG_W * sizeof(uint16_t));
-    portEXIT_CRITICAL(&mux);
-  }
-  portENTER_CRITICAL(&mux);
-  bool stillValid = ((slot == 1) ? nextFrameReady : ((slot == 2) ? prevFrameReady : currFrameReady)) &&
-                    (generation == ((slot == 1) ? nextFrameGeneration : ((slot == 2) ? prevFrameGeneration : currFrameGeneration)));
-  portEXIT_CRITICAL(&mux);
-  return stillValid;
-}
-
-static void updatePptProgress(ContentMode mode, uint32_t received, uint32_t total, bool clearScreen) {
-  const int bx = 8, by = 46, bw = 144, bh = 14;
-  uint32_t pct = total ? (received * 100UL / total) : 0;
-  if (pct > 100) pct = 100;
-  if (clearScreen) {
-    tft.fillScreen(BG_NAVY);
-    tft.setTextWrap(false);
-    tft.setTextColor(WHITE, BG_NAVY);
-    tft.setTextSize(1);
-    tft.setCursor(8, 18);
-    tft.print(mode == CONTENT_NEXT_SLIDE ? "NEXT SLIDE" : (mode == CONTENT_TEXT ? "TEXT DATA" : "POWERPOINT"));
-    tft.drawRoundRect(bx, by, bw, bh, 3, CYAN);
-  }
-  tft.fillRect(bx + 1, by + 1, bw - 2, bh - 2, BG_NAVY);
-  int fillW = (bw - 4) * pct / 100UL;
-  if (fillW > 0) tft.fillRoundRect(bx + 2, by + 2, fillW, bh - 4, 2, CYAN);
-  tft.fillRect(8, 70, 144, 30, BG_NAVY);
-  tft.setTextColor(WHITE, BG_NAVY);
-  tft.setTextSize(1);
-  tft.setCursor(8, 76);
-  tft.print(pct); tft.print("%");
-  tft.setCursor(8, 92);
-  tft.print(received / 1024UL); tft.print(" / "); tft.print(total / 1024UL); tft.print(" KB");
-  tft.setTextWrap(true);
-}
-
-static void drawPptProgress(ContentMode mode, uint32_t received, uint32_t total) {
-  updatePptProgress(mode, received, total, true);
-}
-
+// Chuyển Wi-Fi sang ESP-NOW, reset đồng hồ và khởi tạo giao diện; chờ thả nút vào menu.
 void startPowerPoint() {
   state = POWERPOINT;
   pptPreviousKey = hwControl.ladderKey();
   pptPendingNext = 0;
   pptWaitRelease = true;
-  Serial.println("[PPT V8] Calibrated RIGHT=4 OK=5; legacy mapping ignored");
+  Serial.println("[PPT] Calibrated RIGHT=4 OK=5");
   pptOkArmed = false;
   pptOkPressedAt = 0;
   stopBgm();
-  orientMode = ORIENT_PORTRAIT;
-  contentMode = CONTENT_TEXT; // Minimal timer + slide count, portrait
-  tft.setRotation(0); // Portrait, like the mini-games
-
+  tft.setRotation(0); // Màn hình dọc cố định.
   portENTER_CRITICAL(&mux);
-  memset(currImgBuffer, 0, sizeof(currImgBuffer));
-  memset(nextImgBuffer, 0, sizeof(nextImgBuffer));
-  memset(prevImgBuffer, 0, sizeof(prevImgBuffer));
-  memset(slideTextBuf, 0, sizeof(slideTextBuf));
-  strcpy(slideTextBuf, "Waiting for slide...");
-  currImgDirty = nextImgDirty = textUpdated = false;
-  currFrameReady = nextFrameReady = prevFrameReady = false;
-  memset(currRxMap, 0, sizeof(currRxMap));
-  memset(nextRxMap, 0, sizeof(nextRxMap));
-  memset(prevRxMap, 0, sizeof(prevRxMap));
-  memset(textRxMap, 0, sizeof(textRxMap));
-  currRxCount = nextRxCount = prevRxCount = textRxCount = 0;
-  currFrameGeneration = nextFrameGeneration = prevFrameGeneration = 0;
-  displayNextCache = false; displayPrevCache = false;
-  textRxTotal = 0;
+  slideTextBuf[0] = '\0';
+  textUpdated = false;
   portEXIT_CRITICAL(&mux);
   lastPacketMs = 0;
-  textScrollLine = 0;
-  totalWrappedLines = 0;
-  pptTextVisibleLines = 6;
   pptSlideIndex = 0; pptSlideTotal = 0;
   pptTimerRunning = false; pptTimerAccumulatedMs = 0; pptTimerStartMs = 0; pptLastUiTick = millis();
 
@@ -1711,6 +1419,7 @@ void startPowerPoint() {
   renderPptFullScreen();
 }
 
+// Giải phóng ESP-NOW và khôi phục chế độ Wi-Fi trước khi vẽ menu.
 void stopPowerPoint() {
   state = MENU;
   if (espNowInitialized) {
@@ -1725,10 +1434,9 @@ void stopPowerPoint() {
   drawMenu();
 }
 
+// Xử lý cạnh nhấn/thả, giữ OK 5 giây và nhận dashboard; RIGHT chỉ gửi khi thả.
 void runPowerPoint() {
   static uint32_t lastPongMs = 0, lastDotMs = 0;
-  static uint32_t lastProgressDraw = 0;
-  static uint32_t lastProgressCount = 0;
   const uint32_t now = millis();
 
   ControlSignal ctrl = hwControl.poll();
@@ -1749,13 +1457,13 @@ void runPowerPoint() {
   if (pptPendingNext && adc > 2189 && adc < 3507) pptPendingNext = 0;
   static uint32_t lastAdcLog = 0;
   if (key != pptPreviousKey || (key != 0 && keyNow - lastAdcLog >= 500)) {
-    Serial.printf("[PPT V8 KEY] ADC=%d RAW=%d LOGICAL=%d\n", hwControl.adcMedian(), rawKey, key);
+    Serial.printf("[PPT KEY] ADC=%d RAW=%d LOGICAL=%d\n", hwControl.adcMedian(), rawKey, key);
     lastAdcLog = keyNow;
   }
   if (key == 0) {
     if (pptPendingNext && pptPreviousKey == 4) {
       sendPptCommand(1);
-      Serial.println("[PPT V8] RIGHT release -> NEXT");
+      Serial.println("[PPT] RIGHT release -> NEXT");
     }
     pptPendingNext = 0;
     pptWaitRelease = false;
@@ -1776,21 +1484,21 @@ void runPowerPoint() {
     pptOkArmed = false;
     pptPendingNext = 0;
     pptMenuReleaseGuard = true;
-    Serial.println("[PPT V8] OK HOLD 5S -> MENU");
+    Serial.println("[PPT] OK HOLD 5S -> MENU");
     setLaser(false); stopPowerPoint(); return;
   }
   pptPreviousKey = key;
 
-  bool currDirty, nextDirty, txtDirty;
+  // Lấy snapshot nguyên vẹn để callback không ghi đè khi đang phân tích.
+  char snap[DASHBOARD_CAPACITY];
+  bool txtDirty;
   portENTER_CRITICAL(&mux);
-  currDirty = currImgDirty; currImgDirty = false;
-  nextDirty = nextImgDirty; nextImgDirty = false;
-  txtDirty = textUpdated; textUpdated = false;
+  txtDirty = textUpdated;
+  if (txtDirty) memcpy(snap, slideTextBuf, sizeof(snap));
+  textUpdated = false;
   portEXIT_CRITICAL(&mux);
-
   if (txtDirty) {
-    char snap[2048], idx[16], tot[16];
-    portENTER_CRITICAL(&mux); memcpy(snap, slideTextBuf, sizeof(snap)); snap[sizeof(snap)-1]='\0'; portEXIT_CRITICAL(&mux);
+    char idx[16], tot[16];
     getDashboardField(snap, "INDEX", idx, sizeof(idx));
     getDashboardField(snap, "TOTAL", tot, sizeof(tot));
     if (idx[0]) pptSlideIndex = atoi(idx);
@@ -1799,28 +1507,6 @@ void runPowerPoint() {
   }
   // Update the stopwatch display once per second without touching slide state.
   if (now - pptLastUiTick >= 100) { pptLastUiTick = now; drawPptClockOnly(); }
-
-  // Throttled progress refresh; never redraw the whole screen for each packet.
-  uint32_t progressCount, progressTotal;
-  bool frameReady = false;
-  portENTER_CRITICAL(&mux);
-  if (contentMode == CONTENT_TEXT) {
-    progressCount = textRxCount;
-    progressTotal = textRxTotal ? textRxTotal : 1;
-  } else {
-    bool progressUsesNext = (contentMode == CONTENT_NEXT_SLIDE) || displayNextCache;
-    progressCount = progressUsesNext ? nextRxCount : currRxCount;
-    progressTotal = (uint32_t)IMG_W * IMG_H * 2U;
-    frameReady = progressUsesNext ? nextFrameReady : currFrameReady;
-  }
-  portEXIT_CRITICAL(&mux);
-  if (false && contentMode != CONTENT_TEXT && !frameReady &&
-      progressCount != lastProgressCount && now - lastProgressDraw >= 180) {
-    lastProgressCount = progressCount;
-    lastProgressDraw = now;
-    updatePptProgress(contentMode, progressCount, progressTotal, false);
-    drawStatusDot();
-  }
 
   if (now - lastDotMs > 200) {
     lastDotMs = now;
@@ -2335,6 +2021,7 @@ void drawResultChoice() {
   }
 }
 
+// Lưu kết quả và cấp độ game theo quy tắc hiện hành.
 void saveResult() {
   stopBgm();
   int slot = gameSlot(lastGame);
@@ -2445,6 +2132,7 @@ void startSnake() {
   snakeTick = millis();
 }
 
+// Cập nhật hướng, di chuyển, va chạm và thức ăn cho tối đa hai người chơi.
 void runSnake() {
   if (longPress) { saveLevels(); drawMenu(); return; }
 
@@ -2622,6 +2310,7 @@ void startTetris() {
   tetrisTick = millis();
 }
 
+// Xử lý dịch/xoay khối, trọng lực, khóa khối và xóa hàng.
 void runTetris() {
   if (longPress) { saveLevels(); drawMenu(); return; }
   int ox = px, oy = py, orot = rot;
@@ -2701,6 +2390,7 @@ bool oTrong(int x, int y) {
   return x >= 0 && x < PC && y >= 0 && y < PR && maze[y][x] != '#';
 }
 
+// Tìm đường BFS trên mê cung để ma đuổi Pac-Man.
 void diChuyenGhost() {
   const int SO_O = PC * PR;
   int hangDoi[SO_O], cha[SO_O];
@@ -2756,6 +2446,7 @@ void startPacman() {
   ghostTick = millis();
 }
 
+// Cập nhật nhân vật, ma, điểm và điều kiện thắng/thua.
 void runPacman() {
   if (longPress) { saveLevels(); drawMenu(); return; }
   uint32_t now = millis();
@@ -2838,6 +2529,7 @@ void startBreakout() {
   breakTick = millis();
 }
 
+// Cập nhật thanh đỡ, bóng và va chạm gạch theo tick game.
 void runBreakout() {
   if (longPress) { saveLevels(); drawMenu(); return; }
   uint32_t now = millis();
@@ -2907,9 +2599,10 @@ void startGame(int idx) {
   }
 }
 
+// Khởi tạo phần cứng, cấu hình lưu trữ và giao diện trước vòng lặp.
 void setup() {
   Serial.begin(115200);
-  Serial.println("ESP32 CONSOLE V8 ADC");
+  Serial.println("ESP32 CONSOLE ADC");
   initLaser();
   hwControl.begin();
   initSound();
@@ -2930,6 +2623,7 @@ void setup() {
   playWinSfx();
 }
 
+// Điều phối theo trạng thái hiện tại; không chạy logic game khi ở menu.
 void loop() {
   updateGlobalLaser(hwControl.pollLaserButton());
 

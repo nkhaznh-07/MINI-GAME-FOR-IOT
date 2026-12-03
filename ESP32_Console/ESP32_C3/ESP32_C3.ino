@@ -14,9 +14,9 @@ uint8_t s3PeerMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 // Struct gói dữ liệu C3 -> S3 (188 bytes)
 typedef struct __attribute__((packed)) {
   uint16_t magic;      // 0x5A77
-  uint8_t type;        // 1: Slide hiện tại, 2: Văn bản UTF-8, 3: Ping, 4: Slide kế tiếp
-  uint16_t param1;     // Số thứ tự dòng ảnh (0..125) hoặc Offset byte chữ
-  uint16_t param2;     // Offset byte trong dòng (0 hoặc 158) hoặc Tổng độ dài chữ
+  uint8_t type;        // 2: Dashboard ASCII, 3: Ping
+  uint16_t param1;     // Offset dashboard (luôn 0)
+  uint16_t param2;     // Tổng độ dài dashboard
   uint8_t len;         // Số byte thực tế trong data[]
   uint8_t data[MAX_PAYLOAD];
 } DataPacket;
@@ -29,9 +29,9 @@ typedef struct __attribute__((packed)) {
 } CmdPacket;
 
 String serialLine = "";
-uint8_t decodeBuf[2048];
+uint8_t decodeBuf[64];
 // Diagnostic counters: distinguish PC->C3 serial reception from C3->S3 radio forwarding.
-volatile uint32_t dbgSerialLines = 0, dbgImageRows = 0, dbgBase64OK = 0, dbgBase64Fail = 0;
+volatile uint32_t dbgSerialLines = 0, dbgBase64OK = 0, dbgBase64Fail = 0;
 volatile uint32_t dbgEspNowEnqueued = 0, dbgEspNowFailed = 0;
 uint32_t dbgLastPrintMs = 0;
 
@@ -124,35 +124,6 @@ void sendPacketSafe(DataPacket &pkt) {
   }
 }
 
-void forwardImageRow(uint8_t pktType, const String& line) {
-  int secondColon = line.indexOf(':', 2);
-  if (secondColon == -1) return;
-
-  uint16_t rowIdx = (uint16_t)line.substring(2, secondColon).toInt();
-  String b64 = line.substring(secondColon + 1);
-
-  size_t outLen = 0;
-  int ret = mbedtls_base64_decode(decodeBuf, sizeof(decodeBuf), &outLen,
-                                  (const unsigned char*)b64.c_str(), b64.length());
-  if (ret == 0 && outLen == 316 && rowIdx < 126) {
-    ++dbgBase64OK;
-    ++dbgImageRows;
-    lastTrafficFlashMs = millis();
-    for (uint16_t partOffset = 0; partOffset < 316; partOffset += 158) {
-      DataPacket pkt = {};
-      pkt.magic = 0x5A77;
-      pkt.type = pktType;
-      pkt.param1 = rowIdx;
-      pkt.param2 = partOffset;
-      pkt.len = 158;
-      memcpy(pkt.data, decodeBuf + partOffset, 158);
-      sendPacketSafe(pkt);
-    }
-  } else {
-    ++dbgBase64Fail;
-  }
-}
-
 void processSerialLine(const String& line) {
   if (line.length() == 0) return;
   ++dbgSerialLines;
@@ -175,55 +146,26 @@ void processSerialLine(const String& line) {
     return;
   }
 
-  // Legacy image packet lines (ignored by Dashboard-only Python): I:<row_idx>:<base64_316bytes>
-  if (line.startsWith("I:")) {
-    forwardImageRow(1, line);
+  // Dashboard ASCII ngắn, mã hóa Base64 trên USB để không chứa newline.
+  if (!line.startsWith("T:")) return;
+  String b64 = line.substring(2);
+  size_t outLen = 0;
+  int ret = mbedtls_base64_decode(decodeBuf, sizeof(decodeBuf), &outLen,
+                                  (const unsigned char*)b64.c_str(), b64.length());
+  if (ret != 0 || outLen == 0 || outLen >= sizeof(decodeBuf)) {
+    ++dbgBase64Fail;
+    return;
   }
-  // Dòng ảnh slide kế tiếp: N:<row_idx>:<base64_316bytes>
-  else if (line.startsWith("N:")) {
-    forwardImageRow(4, line);
-  }
-  // Dòng ảnh slide trước: B:<row_idx>:<base64_316bytes>
-  else if (line.startsWith("B:")) {
-    forwardImageRow(5, line);
-  }
-  // Nội dung chữ: T:<base64_utf8>
-  else if (line.startsWith("T:")) {
-    lastTrafficFlashMs = millis();
-    String b64 = line.substring(2);
-    if (b64.length() == 0) {
-      const char* emptyMsg = "(Slide không có nội dung văn bản)";
-      size_t msgLen = strlen(emptyMsg);
-      DataPacket pkt = {};
-      pkt.magic = 0x5A77;
-      pkt.type = 2;
-      pkt.param1 = 0;
-      pkt.param2 = (uint16_t)msgLen;
-      pkt.len = (uint8_t)msgLen;
-      memcpy(pkt.data, emptyMsg, msgLen);
-      sendPacketSafe(pkt);
-      return;
-    }
-
-    size_t outLen = 0;
-    int ret = mbedtls_base64_decode(decodeBuf, sizeof(decodeBuf), &outLen,
-                                    (const unsigned char*)b64.c_str(), b64.length());
-    if (ret == 0 && outLen > 0) {
-      size_t offset = 0;
-      while (offset < outLen) {
-        size_t chunk = min((size_t)MAX_PAYLOAD, outLen - offset);
-        DataPacket pkt = {};
-        pkt.magic = 0x5A77;
-        pkt.type = 2;
-        pkt.param1 = (uint16_t)offset;
-        pkt.param2 = (uint16_t)outLen;
-        pkt.len = (uint8_t)chunk;
-        memcpy(pkt.data, decodeBuf + offset, chunk);
-        sendPacketSafe(pkt);
-        offset += chunk;
-      }
-    }
-  }
+  ++dbgBase64OK;
+  lastTrafficFlashMs = millis();
+  DataPacket pkt = {};
+  pkt.magic = 0x5A77;
+  pkt.type = 2;
+  pkt.param1 = 0; // Dashboard luôn nằm trong một gói.
+  pkt.param2 = (uint16_t)outLen;
+  pkt.len = (uint8_t)outLen;
+  memcpy(pkt.data, decodeBuf, outLen);
+  sendPacketSafe(pkt);
 }
 
 void setup() {
@@ -231,7 +173,7 @@ void setup() {
   setLed(true); // Sáng nhẹ 150ms báo khởi động
 
   Serial.begin(460800);
-  Serial.setRxBufferSize(8192);
+  Serial.setRxBufferSize(8192); // Giữ bộ đệm USB đang hoạt động ổn định.
   serialLine.reserve(512);
 
   WiFi.mode(WIFI_STA);
@@ -269,8 +211,8 @@ void loop() {
   }
   if (millis() - dbgLastPrintMs >= 2500) {
     dbgLastPrintMs = millis();
-    Serial.printf("DBG:C3 lines=%lu rows=%lu b64ok=%lu b64err=%lu nowOK=%lu nowErr=%lu\n",
-      (unsigned long)dbgSerialLines, (unsigned long)dbgImageRows,
+    Serial.printf("DBG:C3 lines=%lu b64ok=%lu b64err=%lu nowOK=%lu nowErr=%lu\n",
+      (unsigned long)dbgSerialLines, 
       (unsigned long)dbgBase64OK, (unsigned long)dbgBase64Fail,
       (unsigned long)dbgEspNowEnqueued, (unsigned long)dbgEspNowFailed);
   }

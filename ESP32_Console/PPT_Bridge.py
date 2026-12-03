@@ -2,10 +2,8 @@ import os
 import sys
 import time
 import base64
-import tempfile
 import threading
 import subprocess
-import io
 
 if not getattr(sys, "frozen", False):
     for mod, pkg in {"serial": "pyserial", "win32com": "pywin32"}.items():
@@ -21,8 +19,6 @@ import pythoncom
 import win32com.client
 
 BAUD_RATE = 460800
-IMG_W = 158
-IMG_H = 126
 ESP_VIDS = {0x303A, 0x1A86, 0x10C4}
 
 def find_device_port():
@@ -85,56 +81,12 @@ def find_device_port():
                     pass
 
     print("[!] Không nhận được handshake từ ESP32-C3.")
-    print("    Kiểm tra đã nạp firmware C3 45s Optimized tương ứng chưa.")
+    print("    Kiểm tra đã nạp firmware C3 tương ứng chưa.")
     print("    Không mở Serial Monitor đồng thời. Nếu C3 reset khi mở COM, thử cáp/driver USB khác.")
     return None
 
-def extract_shape_text(shape):
-    texts = []
-    try:
-        if shape.HasTextFrame and shape.TextFrame.HasText:
-            raw = shape.TextFrame.TextRange.Text.strip()
-            if raw:
-                texts.append(raw.replace("\r", "\n"))
-        if shape.HasTable:
-            table = shape.Table
-            for r in range(1, table.Rows.Count + 1):
-                row_items = []
-                for c in range(1, table.Columns.Count + 1):
-                    cell_txt = table.Cell(r, c).Shape.TextFrame.TextRange.Text.strip()
-                    if cell_txt:
-                        row_items.append(cell_txt.replace("\r", " "))
-                if row_items:
-                    texts.append(" | ".join(row_items))
-        if shape.Type == 6:
-            for i in range(1, shape.GroupItems.Count + 1):
-                sub_txt = extract_shape_text(shape.GroupItems(i))
-                if sub_txt:
-                    texts.append(sub_txt)
-    except Exception:
-        pass
-    return "\n".join(texts)
-
-def extract_slide_title(slide):
-    text = extract_slide_text(slide)
-    for line in text.splitlines():
-        line = line.strip()
-        if line:
-            return line[:90]
-    return "(Không có tiêu đề)"
-
-def extract_slide_text(slide):
-    all_texts = []
-    try:
-        for i in range(1, slide.Shapes.Count + 1):
-            t = extract_shape_text(slide.Shapes(i))
-            if t:
-                all_texts.append(t)
-    except Exception:
-        pass
-    return "\n".join(all_texts).strip()
-
 class PowerPointBridge:
+    """Cầu nối USB và PowerPoint COM: một luồng nhận lệnh, một luồng đồng bộ."""
     def __init__(self, ser):
         self.ser = ser
         self.running = True
@@ -145,6 +97,7 @@ class PowerPointBridge:
         self.last_status = ""
 
     def send_line(self, line_str):
+        """Gửi một dòng ASCII qua Serial; khóa tránh ghi xen kẽ."""
         with self.lock:
             try:
                 self.ser.write((line_str + "\n").encode("ascii"))
@@ -166,6 +119,7 @@ class PowerPointBridge:
             self.last_status_print = now
 
     def execute_ppt_command(self, cmd):
+        """Thực thi NEXT/PREV trong COM apartment của luồng nhận."""
         pythoncom.CoInitialize()
         try:
             app = self.get_ppt_app()
@@ -208,12 +162,10 @@ class PowerPointBridge:
                 time.sleep(0.1)
 
     def sync_loop(self):
+        """Gửi heartbeat định kỳ và INDEX/TOTAL; không chụp ảnh slide."""
         pythoncom.CoInitialize()
         last_ping = 0
         last_dashboard = 0
-        presentation_started = time.time()
-        last_presentation_key = None
-        slide_started = time.time()
         try:
             while self.running:
                 now = time.time()
@@ -248,10 +200,6 @@ class PowerPointBridge:
                     sig = f"{pres.Name}_{current_slide.SlideID}_{curr_idx}_{total_slides}"
                     if sig != self.last_slide_signature:
                         self.last_slide_signature = sig
-                        slide_started = time.time()
-                        if last_presentation_key != pres.Name:
-                            last_presentation_key = pres.Name
-                            presentation_started = time.time()
                         print(f"[*] Dashboard: slide {curr_idx}/{total_slides} (text-only; bỏ truyền ảnh)")
 
                     # Minimal payload: only current slide index and total.

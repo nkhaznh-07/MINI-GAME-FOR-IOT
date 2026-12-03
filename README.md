@@ -40,7 +40,7 @@ Dự án tích hợp bốn trò chơi kinh điển, Web Gamepad, bàn phím ảo
 - Tắt âm thanh trong chế độ thuyết trình.
 - Nút laser độc lập với nút OK.
 
-> Chế độ thuyết trình hiện hành chỉ đồng bộ chỉ số slide và tổng số slide. Không truyền ảnh RGB565 của slide, ghi chú, bản xem trước slide kế tiếp hoặc chuyển hướng màn hình trong chế độ này. Một số hàm và bộ đệm tương thích cũ vẫn còn trong mã nguồn nhưng không phải chức năng đang sử dụng.
+> Chế độ thuyết trình hiện hành chỉ đồng bộ chỉ số slide và tổng số slide. Không truyền ảnh RGB565 của slide, ghi chú, bản xem trước slide kế tiếp hoặc chuyển hướng màn hình trong chế độ này. Các bộ đệm và hàm truyền ảnh/ghi chú cũ đã được loại bỏ.
 
 ### 🌐 Wi-Fi và Web Gamepad
 
@@ -171,12 +171,16 @@ Các ngưỡng dưới đây được hiệu chỉnh theo hai lần đo thực t
 
 ### Cấu trúc mã nguồn
 
+Các sketch và Python Bridge nằm trong thư mục `ESP32_Console/`.
+
 ```text
-.
+ESP32_Console/
 ├── README.md
 ├── ESP32S3_PowerPoint_TimerOnly/
 │   ├── ESP32S3_PowerPoint_TimerOnly.ino
-│   └── ConsoleTypes.h
+│   ├── ConsoleTypes.h
+│   ├── VirtualKeyboard.cpp
+│   └── VirtualKeyboard.h
 ├── ESP32_C3_Bridge_TimerOnly/
 │   └── ESP32_C3_Bridge_TimerOnly.ino
 └── ppt_bridge_TimerOnly.py
@@ -193,7 +197,7 @@ Giữ file `ConsoleTypes.h` cùng thư mục sketch S3 để tránh lỗi kiểu
 - [VirtualKeyboard-FOR-ESP32](https://github.com/nkhaznh-07/VirtualKeyboard-FOR-ESP32)
 - Các thư viện thuộc ESP32 Arduino core: SPI, WiFi, WebServer, esp_now, esp_wifi, Preferences và mbedtls/base64 (phía cầu nối).
 
-Cài các thư viện qua Library Manager; với VirtualKeyboard, tải ZIP từ GitHub và chọn **Sketch → Include Library → Add .ZIP Library**. Firmware sử dụng `vkb.begin(160, 128, 37, vkbDrawCallback)`.
+Cài các thư viện qua Library Manager. VirtualKeyboard đã đi kèm sketch S3; không cần cài thêm bản trùng. Firmware sử dụng `vkb.begin(160, 128, 37, vkbDrawCallback)`.
 
 ### Cấu hình Arduino IDE
 
@@ -296,6 +300,19 @@ Khi vào PowerPoint, đồng hồ được reset và ở trạng thái READY. DO
 
 LED phản ánh heartbeat của hai phía, không tự chứng minh PowerPoint COM đã đọc được slide.
 
+## Luồng mã nguồn và bảo trì
+
+- S3: `setup()` khởi tạo; `loop()` phân phối trạng thái; `hwControl.poll()` đọc ADC; `runPowerPoint()` xử lý nút và đồng hồ; `renderGame()` đẩy framebuffer.
+- C3: `processSerialLine()` nhận HELLO?, P hoặc T:Base64; `sendPacketSafe()` gửi ESP-NOW; `onDataRecv()` chuyển NEXT/PREV về PC.
+- Python: `serial_reader_loop()` nhận lệnh; `sync_loop()` đọc COM và gửi INDEX/TOTAL.
+- Dashboard giới hạn 63 byte ASCII, nằm trong một gói ESP-NOW; header và magic giữ nguyên. Không hỗ trợ gói ảnh hoặc văn bản chia mảnh cũ. Nạp cả hai sketch cùng bộ mã này để kiểm thử đồng bộ.
+- `mux` bảo vệ snapshot giữa callback Wi-Fi và loop; framebuffer 40 KiB vẫn cần cho game và đồng hồ.
+- Chú thích tiếng Việt giải thích các điểm vào chính; tên biến/hàm và ngưỡng ADC đang hoạt động được giữ để dễ đối chiếu.
+
+### Dọn dẹp bộ nhớ
+
+Các mảng ảnh (4 × 158 × 126 × 2 byte), ảnh thu nhỏ, dòng ghi chú và ba mảng chữ 2048 byte được thay bằng hộp thư dashboard 64 byte. Tổng dung lượng khai báo giảm **206,120 byte** (chưa tính bitmap và biến trạng thái đã xóa). Đây là phép tính kích thước mảng trong source, không phải mức heap thực tế tăng lên; trình biên dịch có thể đã loại bỏ một số mảng không dùng. C3 giảm bộ đệm giải mã từ 2048 xuống 64 byte. Giữ nguyên bộ đệm Serial và framebuffer đang dùng.
+
 ## Tối ưu hiệu năng
 
 - Một framebuffer `GFXcanvas16` 128×160 RGB565 dùng chung, dữ liệu pixel 40.960 byte (40 KiB).
@@ -317,7 +334,7 @@ Chưa có số liệu benchmark FPS, độ trễ hoặc bộ nhớ đo trên thi
 | Không đọc được slide | Mở PowerPoint desktop và presentation, thử Slide Show, chạy bridge cùng mức quyền với PowerPoint. |
 | Web Gamepad không truy cập được | Kiểm tra IP và mạng Wi-Fi; thoát PowerPoint trước khi dùng Web Gamepad. |
 | TFT sai màu hoặc nháy | Kiểm tra dây SPI, nguồn, loại tab ST7735 và giữ SPI mặc định 27 MHz. |
-| Lỗi SoundNote/ContentMode | Giữ ConsoleTypes.h cùng sketch S3. |
+| Lỗi SoundNote | Giữ ConsoleTypes.h cùng sketch S3. |
 | cc1plus.exe báo out of memory | Đóng ứng dụng nặng, kiểm tra RAM/pagefile Windows và thử biên dịch lại. |
 
 ## Giới hạn và an toàn
